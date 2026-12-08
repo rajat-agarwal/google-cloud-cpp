@@ -239,7 +239,49 @@ AsyncConnectionImpl::AsyncConnectionImpl(
     : cq_(std::move(cq)),
       refresh_(std::move(refresh)),
       stub_(std::move(stub)),
-      options_(std::move(options)) {}
+      options_(std::move(options)) {
+  auto const base_stall_timeout =
+      options_.has<storage_experimental::ActiveReadStallTimeoutOption>()
+          ? options_.get<storage_experimental::ActiveReadStallTimeoutOption>()
+          : std::chrono::milliseconds(0);
+  if (base_stall_timeout > std::chrono::milliseconds::zero()) {
+    auto const rate_limit =
+        options_.has<storage_experimental::StallRecoveryRateLimitOption>()
+            ? options_.get<storage_experimental::StallRecoveryRateLimitOption>()
+            : 0.0;
+    auto const max_concurrent =
+        options_.has<storage_experimental::MaxConcurrentStallRecoveriesOption>()
+            ? options_.get<
+                  storage_experimental::MaxConcurrentStallRecoveriesOption>()
+            : std::int64_t{0};
+    auto const max_total =
+        options_.has<storage_experimental::MaxTotalStallRecoveriesOption>()
+            ? options_
+                  .get<storage_experimental::MaxTotalStallRecoveriesOption>()
+            : std::int64_t{0};
+    stall_recovery_limiter_ = std::make_shared<storage::internal::HedgeLimiter>(
+        rate_limit, rate_limit, max_concurrent, max_total);
+    auto const max_stall_timeout =
+        options_.has<storage_experimental::MaxActiveReadStallTimeoutOption>()
+            ? options_
+                  .get<storage_experimental::MaxActiveReadStallTimeoutOption>()
+            : std::chrono::milliseconds(30000);
+    double const adaptive_multiplier =
+        options_.has<storage_experimental::AdaptiveReadStallMultiplierOption>()
+            ? options_.get<
+                  storage_experimental::AdaptiveReadStallMultiplierOption>()
+            : 0.0;
+    auto const overload_cooldown =
+        options_
+                .has<storage_experimental::StallRecoveryOverloadCooldownOption>()
+            ? options_.get<
+                  storage_experimental::StallRecoveryOverloadCooldownOption>()
+            : AdaptiveStallThreshold::kDefaultOverloadCooldown;
+    stall_threshold_ = std::make_shared<AdaptiveStallThreshold>(
+        base_stall_timeout, max_stall_timeout, adaptive_multiplier,
+        overload_cooldown);
+  }
+}
 
 future<StatusOr<google::storage::v2::Bucket>> AsyncConnectionImpl::GetBucket(
     GetBucketParams p) {
@@ -343,11 +385,18 @@ AsyncConnectionImpl::Open(OpenParams p) {
       function_name, OpenLogging::kDisabled);
 
   auto pending = factory(std::move(initial_request));
+  ObjectDescriptorImpl::StallRecoveryConfig stall_config;
+  if (stall_recovery_limiter_) {
+    stall_config.cq = cq_;
+    stall_config.limiter = stall_recovery_limiter_;
+    stall_config.threshold = stall_threshold_;
+  }
   using ReturnType = std::shared_ptr<storage::ObjectDescriptorConnection>;
   return pending.then([rp = std::move(resume_policy), fa = std::move(factory),
                        qfa = std::move(clean_resume_factory),
                        rs = std::move(p.read_spec),
-                       options = std::move(p.options), refresh = refresh_](
+                       options = std::move(p.options), refresh = refresh_,
+                       sc = std::move(stall_config)](
                           auto f) mutable -> StatusOr<ReturnType> {
     auto result = f.get();
     if (!result) return std::move(result).status();
@@ -368,7 +417,8 @@ AsyncConnectionImpl::Open(OpenParams p) {
     };
     auto impl = std::make_shared<ObjectDescriptorImpl>(
         std::move(rp), std::move(fa), std::move(qfa), std::move(rs),
-        std::move(result->stream), std::move(options), std::move(transport_ok));
+        std::move(result->stream), std::move(options), std::move(transport_ok),
+        std::move(sc));
     impl->Start(std::move(result->first_response));
     return ReturnType(impl);
   });

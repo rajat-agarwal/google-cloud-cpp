@@ -176,6 +176,11 @@ class MultiStreamManager {
     return streams_.end();
   }
 
+  template <typename Fn>
+  void ForEach(Fn&& fn) {
+    for (auto& s : streams_) fn(s);
+  }
+
   bool Empty() const { return streams_.empty(); }
   ConstStreamIterator End() const { return streams_.end(); }
   std::size_t Size() const { return streams_.size(); }

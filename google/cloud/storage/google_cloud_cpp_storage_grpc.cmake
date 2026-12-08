@@ -99,6 +99,7 @@ add_library(
     async/writer_connection.h
     grpc_plugin.cc
     grpc_plugin.h
+    internal/async/adaptive_stall_threshold.h
     internal/async/checksum_helpers.h
     internal/async/connection_fwd.h
     internal/async/connection_impl.cc
@@ -415,11 +416,13 @@ set(storage_client_grpc_unit_tests
     async/token_test.cc
     async/writer_test.cc
     grpc_plugin_test.cc
+    internal/async/adaptive_stall_threshold_test.cc
     internal/async/connection_impl_appendable_upload_test.cc
     internal/async/connection_impl_insert_test.cc
     internal/async/connection_impl_open_test.cc
     internal/async/connection_impl_read_hash_test.cc
     internal/async/connection_impl_read_test.cc
+    internal/async/connection_impl_stall_recovery_test.cc
     internal/async/connection_impl_test.cc
     internal/async/connection_impl_upload_hash_test.cc
     internal/async/connection_impl_upload_test.cc

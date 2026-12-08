@@ -176,6 +176,149 @@ struct HedgingThreadPoolSizeOption {
 };
 
 /**
+ * Base (minimum) timeout for active-only mid-stream stall detection on async
+ * BiDi read streams (`AsyncClient::Open()` / `ObjectDescriptor`).
+ *
+ * Unlike `DownloadStallTimeoutOption` (which bounds idle RPC reads as well),
+ * this timer is armed only while at least one `ObjectDescriptor::Read()` range
+ * is actively waiting for bytes on the stream. If no data arrives for the
+ * effective timeout while ranges are active, the stalled BiDi stream is
+ * cancelled and re-opened cleanly, requesting only the remaining unread suffix
+ * of each in-flight range.
+ *
+ * When `AdaptiveReadStallMultiplierOption` is positive, the effective stall
+ * timeout dynamically relaxes up to `MaxActiveReadStallTimeoutOption` based on
+ * observed connection-wide P99 chunk latency, while never dropping below this
+ * base timeout. When `StallRecoveryOverloadCooldownOption` is positive,
+ * `RESOURCE_EXHAUSTED` errors or `UNAVAILABLE` failures during stall-recovery
+ * re-opens temporarily defer new stall recoveries across the connection.
+ *
+ * Scope: Must be set to `> 0ms` at client creation time to initialize the
+ * connection-wide limiter and threshold tracker. Once enabled on the client,
+ * individual `AsyncClient::Open()` calls may override this base timeout or opt
+ * out by setting `<= 0ms`. Per-call opt-in when disabled on the client is a
+ * no-op.
+ *
+ * Set to `<= 0ms` (the default) to disable active read stall recovery.
+ *
+ * @ingroup storage-options
+ */
+struct ActiveReadStallTimeoutOption {
+  using Type = std::chrono::milliseconds;
+};
+
+/**
+ * Multiplier applied to connection-wide observed P99 active chunk latency to
+ * compute an adaptive mid-stream read stall timeout:
+ * `effective_timeout = clamp(max(base, multiplier * p99), base, max_timeout)`.
+ *
+ * This automatically relaxes the stall threshold when systemic backend or VM
+ * latency increases while automatically tightening back toward
+ * `ActiveReadStallTimeoutOption` once latency recovers.
+ *
+ * Scope: Read at client creation time only; per-call overrides are ignored.
+ *
+ * Set to `<= 0.0` (the default) to disable adaptive scaling and use
+ * `ActiveReadStallTimeoutOption` as a fixed timeout.
+ *
+ * @ingroup storage-options
+ */
+struct AdaptiveReadStallMultiplierOption {
+  using Type = double;
+};
+
+/**
+ * Upper bound (ceiling) on the adaptive mid-stream read stall timeout when
+ * `AdaptiveReadStallMultiplierOption` is positive.
+ *
+ * Scope: Read at client creation time only; per-call overrides are ignored.
+ *
+ * If set to less than `ActiveReadStallTimeoutOption`, it is clamped to
+ * `ActiveReadStallTimeoutOption`. The default is 30 seconds (30000ms).
+ *
+ * @ingroup storage-options
+ */
+struct MaxActiveReadStallTimeoutOption {
+  using Type = std::chrono::milliseconds;
+};
+
+/**
+ * Duration for which active mid-stream stall recoveries are deferred across
+ * the connection after observing a backend overload signal
+ * (`RESOURCE_EXHAUSTED` on any stream finish, or `UNAVAILABLE` on a
+ * stall-recovery re-open failure).
+ *
+ * Scope: Read at client creation time only; per-call overrides are ignored.
+ *
+ * The default is 5 seconds (5000ms). Set to `<= 0ms` to disable the overload
+ * cooldown.
+ *
+ * @ingroup storage-options
+ */
+struct StallRecoveryOverloadCooldownOption {
+  using Type = std::chrono::milliseconds;
+};
+
+/**
+ * Maximum total number of mid-stream stall recoveries allowed over the
+ * lifetime of an async client/connection.
+ *
+ * Scope: Read at client creation time only; per-call overrides are ignored.
+ *
+ * Set to `<= 0` (the default) for unlimited.
+ *
+ * @ingroup storage-options
+ */
+struct MaxTotalStallRecoveriesOption {
+  using Type = std::int64_t;
+};
+
+/**
+ * Maximum rate of mid-stream stall recoveries per second across an async
+ * client/connection.
+ *
+ * Scope: Read at client creation time only; per-call overrides are ignored.
+ *
+ * Set to `<= 0.0` (the default) for unlimited.
+ *
+ * @ingroup storage-options
+ */
+struct StallRecoveryRateLimitOption {
+  using Type = double;
+};
+
+/**
+ * Maximum number of concurrently active mid-stream stall recoveries across an
+ * async client/connection.
+ *
+ * Scope: Read at client creation time only; per-call overrides are ignored.
+ *
+ * Set to `<= 0` (the default) for unlimited.
+ *
+ * @ingroup storage-options
+ */
+struct MaxConcurrentStallRecoveriesOption {
+  using Type = std::int64_t;
+};
+
+/**
+ * Lifetime maximum number of mid-stream stall recoveries allowed per BiDi read
+ * stream slot on an `ObjectDescriptor` (carried across all resumes on that
+ * stream slot without resetting).
+ *
+ * Scope: May be set at client creation time or overridden per
+ * `AsyncClient::Open()` call.
+ *
+ * Prevents a single uniformly slow object or stream from triggering unbounded
+ * stall recoveries. The default is 8. Set to `<= 0` for unlimited.
+ *
+ * @ingroup storage-options
+ */
+struct MaxStallRecoveriesPerStreamOption {
+  using Type = int;
+};
+
+/**
  * Set the HTTP version used by the client.
  *
  * If this option is not provided, or is set to `default` then the library uses
@@ -614,6 +757,14 @@ using ClientOptionList = ::google::cloud::OptionList<
     storage_experimental::MaxReadHedgesOption,
     storage_experimental::ReadThreadPoolSizeOption,
     storage_experimental::HedgingThreadPoolSizeOption,
+    storage_experimental::ActiveReadStallTimeoutOption,
+    storage_experimental::AdaptiveReadStallMultiplierOption,
+    storage_experimental::MaxActiveReadStallTimeoutOption,
+    storage_experimental::StallRecoveryOverloadCooldownOption,
+    storage_experimental::MaxTotalStallRecoveriesOption,
+    storage_experimental::StallRecoveryRateLimitOption,
+    storage_experimental::MaxConcurrentStallRecoveriesOption,
+    storage_experimental::MaxStallRecoveriesPerStreamOption,
     storage_experimental::OTelSpanEnrichmentOption,
     storage_experimental::EnableOTelMetricsOption,
     storage_experimental::EnableOTelDebugMetricsOption>;
