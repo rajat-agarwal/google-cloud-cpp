@@ -21,13 +21,18 @@
 #include "google/cloud/mocks/mock_async_streaming_read_write_rpc.h"
 #include "google/cloud/storage/async/options.h"
 #include "google/cloud/storage/async/resume_policy.h"
+#include "google/cloud/storage/internal/async/adaptive_stall_threshold.h"
 #include "google/cloud/storage/internal/async/default_options.h"
+#include "google/cloud/storage/internal/hedge_limiter.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/storage/testing/canonical_errors.h"
 #include "google/cloud/storage/testing/mock_resume_policy.h"
 #include "google/cloud/storage/testing/mock_storage_stub.h"
+#include "google/cloud/internal/make_status.h"
 #include "google/cloud/testing_util/async_sequencer.h"
+#include "google/cloud/testing_util/fake_clock.h"
 #include "google/cloud/testing_util/is_proto_equal.h"
+#include "google/cloud/testing_util/mock_completion_queue_impl.h"
 #include "google/cloud/testing_util/scoped_log.h"
 #include "google/cloud/testing_util/status_matchers.h"
 #include "absl/strings/match.h"
@@ -36,6 +41,7 @@
 #include <google/protobuf/util/message_differencer.h>
 #include <gmock/gmock.h>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <string>
 #include <thread>
@@ -5189,6 +5195,1183 @@ TEST(ObjectDescriptorImpl, MakeSubsequentStreamDoesNotQueueAfterCancel) {
 
   tested.reset();
   read1.first.set_value(true);
+}
+
+class StallRecoveryTest : public ::testing::Test {
+ protected:
+  using TimerFuture = future<StatusOr<std::chrono::system_clock::time_point>>;
+  using ms = std::chrono::milliseconds;
+
+  struct TimerHandle {
+    ms delay{0};
+    std::shared_ptr<promise<StatusOr<std::chrono::system_clock::time_point>>> p;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    std::atomic<bool> resolved{false};
+
+    void Fire() {
+      if (resolved.exchange(true)) return;
+      p->set_value(std::chrono::system_clock::now());
+    }
+    void CompleteCancelled() {
+      if (resolved.exchange(true)) return;
+      p->set_value(
+          internal::CancelledError("timer cancelled", GCP_ERROR_INFO()));
+    }
+  };
+
+  void InstallTimerCapture() {
+    ON_CALL(*mock_cq_, MakeRelativeTimer)
+        .WillByDefault([this](std::chrono::nanoseconds d) {
+          auto handle = std::make_shared<TimerHandle>();
+          handle->delay = std::chrono::duration_cast<ms>(d);
+          handle->cancelled = std::make_shared<std::atomic<bool>>(false);
+          handle->p = std::make_shared<
+              promise<StatusOr<std::chrono::system_clock::time_point>>>(
+              [c = handle->cancelled] { c->store(true); });
+          TimerFuture f = handle->p->get_future();
+          {
+            std::lock_guard<std::mutex> lk(timers_mu_);
+            timers_.push_back(handle);
+          }
+          return f;
+        });
+  }
+
+  std::size_t TimerCount() const {
+    std::lock_guard<std::mutex> lk(timers_mu_);
+    return timers_.size();
+  }
+
+  std::shared_ptr<TimerHandle> TimerAt(std::size_t idx) const {
+    std::lock_guard<std::mutex> lk(timers_mu_);
+    return timers_.at(idx);
+  }
+
+  static Response MakeDataChunk(std::int64_t read_id, std::int64_t offset,
+                                std::string data, bool range_end) {
+    Response r;
+    auto* dr = r.add_object_data_ranges();
+    dr->mutable_read_range()->set_read_id(read_id);
+    dr->mutable_read_range()->set_read_offset(offset);
+    dr->mutable_read_range()->set_read_length(
+        static_cast<std::int64_t>(data.size()));
+    dr->set_range_end(range_end);
+    dr->mutable_checksummed_data()->set_content(std::move(data));
+    return r;
+  }
+
+  static std::string FlattenRead(
+      storage::AsyncReaderConnection::ReadResponse const& r) {
+    auto const* payload = absl::get_if<storage::ReadPayload>(&r);
+    if (!payload) return {};
+    std::string out;
+    for (auto sv : payload->contents()) out.append(sv.data(), sv.size());
+    return out;
+  }
+
+  ObjectDescriptorImpl::StallRecoveryConfig MakeConfig(
+      std::shared_ptr<storage::internal::HedgeLimiter> limiter = nullptr,
+      std::shared_ptr<AdaptiveStallThreshold> threshold = nullptr) {
+    ObjectDescriptorImpl::StallRecoveryConfig cfg;
+    cfg.cq = CompletionQueue(mock_cq_);
+    cfg.limiter = std::move(limiter);
+    cfg.threshold = std::move(threshold);
+    cfg.clock = clock_;
+    return cfg;
+  }
+
+  static Options StallOptions(ms timeout, int max_per_stream = 8) {
+    Options options;
+    options.set<storage::EnableMultiStreamOptimizationOption>(false);
+    options.set<storage_experimental::ActiveReadStallTimeoutOption>(timeout);
+    options.set<storage_experimental::MaxStallRecoveriesPerStreamOption>(
+        max_per_stream);
+    return options;
+  }
+
+  std::shared_ptr<testing_util::FakeSteadyClock> clock_ =
+      std::make_shared<testing_util::FakeSteadyClock>();
+  std::shared_ptr<testing_util::MockCompletionQueueImpl> mock_cq_ =
+      std::make_shared<
+          ::testing::NiceMock<testing_util::MockCompletionQueueImpl>>();
+  mutable std::mutex timers_mu_;
+  std::vector<std::shared_ptr<TimerHandle>> timers_;
+};
+
+TEST_F(StallRecoveryTest, ActiveStreamStallsAndResumesUnreadSuffix) {
+  InstallTimerCapture();
+  AsyncSequencer<bool> seq;
+  std::atomic<int> stream1_cancels{0};
+
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Write).WillOnce([](Request const& req, auto) {
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_id(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_offset(), 10);
+    EXPECT_EQ(req.read_ranges(0).read_length(), 20);
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream1, Read)
+      .WillOnce([&seq] {
+        return seq.PushBack("S1.Read1").then([](auto) {
+          return std::make_optional(
+              MakeDataChunk(1, 10, "0123456789", /*range_end=*/false));
+        });
+      })
+      .WillOnce([&seq] {
+        return seq.PushBack("S1.Read2").then([](auto) {
+          return std::optional<Response>{};
+        });
+      });
+  EXPECT_CALL(*stream1, Cancel).WillOnce([&stream1_cancels] {
+    ++stream1_cancels;
+  });
+  EXPECT_CALL(*stream1, Finish).WillOnce([&seq] {
+    return seq.PushBack("S1.Finish").then([](auto) {
+      return Status(StatusCode::kCancelled, "stall cancelled");
+    });
+  });
+
+  auto stream2 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream2, Read)
+      .WillOnce([&seq] {
+        return seq.PushBack("S2.Read1").then([](auto) {
+          return std::make_optional(
+              MakeDataChunk(1, 20, "abcdefghij", /*range_end=*/true));
+        });
+      })
+      .WillOnce([&seq] {
+        return seq.PushBack("S2.Read2").then([](auto) {
+          return std::optional<Response>{};
+        });
+      });
+  EXPECT_CALL(*stream2, Cancel).Times(AtMost(1));
+  EXPECT_CALL(*stream2, Finish).Times(AtMost(1)).WillRepeatedly([] {
+    return make_ready_future(Status{});
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    // Only the unread suffix [20, 30) must be re-requested!
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_id(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_offset(), 20);
+    EXPECT_EQ(req.read_ranges(0).read_length(), 10);
+    return make_ready_future(StatusOr<OpenStreamResult>(OpenStreamResult{
+        std::make_shared<OpenStream>(std::move(stream2)), Response{}}));
+  });
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream1)), StallOptions(ms(1000)),
+      [] { return true; }, MakeConfig());
+  tested->Start(Response{});
+  EXPECT_EQ(TimerCount(), 0U);
+
+  auto reader = tested->Read({10, 20});
+  ASSERT_EQ(TimerCount(), 1U);
+  EXPECT_EQ(TimerAt(0)->delay, ms(1000));
+
+  // Deliver first half of range at t=100ms.
+  clock_->AdvanceTime(ms(100));
+  auto s1_r1 = seq.PopFrontWithName();
+  EXPECT_EQ(s1_r1.second, "S1.Read1");
+  s1_r1.first.set_value(true);
+  EXPECT_EQ(FlattenRead(reader->Read().get()), "0123456789");
+  // No per-chunk timer churn: still only the initial timer.
+  EXPECT_EQ(TimerCount(), 1U);
+
+  // Stall past timeout (t=1200ms -> 1100ms since last_progress=100ms).
+  clock_->AdvanceTime(ms(1100));
+  TimerAt(0)->Fire();
+  EXPECT_EQ(stream1_cancels.load(), 1);
+
+  // Stream 1 closes with kCancelled, triggering resume on stream 2.
+  auto s1_r2 = seq.PopFrontWithName();
+  EXPECT_EQ(s1_r2.second, "S1.Read2");
+  s1_r2.first.set_value(true);
+  auto s1_fin = seq.PopFrontWithName();
+  EXPECT_EQ(s1_fin.second, "S1.Finish");
+  s1_fin.first.set_value(true);
+
+  // Stream 2 arms a fresh stall timer while the range is still active.
+  ASSERT_EQ(TimerCount(), 2U);
+
+  // Deliver unread suffix on stream 2 and complete the range.
+  auto s2_r1 = seq.PopFrontWithName();
+  EXPECT_EQ(s2_r1.second, "S2.Read1");
+  s2_r1.first.set_value(true);
+  EXPECT_EQ(FlattenRead(reader->Read().get()), "abcdefghij");
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(IsOk()));
+
+  // Once active ranges empty out, timer 2 is cancelled and no new timer arms.
+  EXPECT_TRUE(TimerAt(1)->cancelled->load());
+  EXPECT_EQ(TimerCount(), 2U);
+
+  tested->Cancel();
+  TimerAt(1)->CompleteCancelled();
+  auto s2_r2 = seq.PopFrontWithName();
+  s2_r2.first.set_value(true);
+}
+
+TEST_F(StallRecoveryTest, IdleStreamNeverArmsStallTimer) {
+  InstallTimerCapture();
+  AsyncSequencer<bool> seq;
+
+  auto stream = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream, Write).WillOnce([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream, Read)
+      .WillOnce([&seq] {
+        return seq.PushBack("Read1").then([](auto) {
+          return std::make_optional(
+              MakeDataChunk(1, 0, "hello", /*range_end=*/true));
+        });
+      })
+      .WillOnce([&seq] {
+        return seq.PushBack("Read2").then(
+            [](auto) { return std::optional<Response>{}; });
+      });
+  EXPECT_CALL(*stream, Cancel).Times(AtMost(1));
+  EXPECT_CALL(*stream, Finish).Times(AtMost(1)).WillRepeatedly([] {
+    return make_ready_future(Status{});
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).Times(0);
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(500)),
+      [] { return true; }, MakeConfig());
+  tested->Start(Response{});
+
+  // Idle stream has zero timers.
+  clock_->AdvanceTime(std::chrono::seconds(60));
+  EXPECT_EQ(TimerCount(), 0U);
+
+  auto reader = tested->Read({0, 5});
+  ASSERT_EQ(TimerCount(), 1U);
+
+  auto r1 = seq.PopFrontWithName();
+  r1.first.set_value(true);
+  EXPECT_EQ(FlattenRead(reader->Read().get()), "hello");
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(IsOk()));
+
+  // Returned to idle -> timer cancelled and stays at 1.
+  EXPECT_TRUE(TimerAt(0)->cancelled->load());
+  clock_->AdvanceTime(std::chrono::seconds(60));
+  EXPECT_EQ(TimerCount(), 1U);
+
+  tested->Cancel();
+  TimerAt(0)->CompleteCancelled();
+  seq.PopFront().set_value(true);
+}
+
+TEST_F(StallRecoveryTest, ProgressRearmsForRemainingDeltaWithoutFalseCancel) {
+  InstallTimerCapture();
+  AsyncSequencer<bool> seq;
+  std::atomic<int> cancels{0};
+
+  auto stream = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream, Write).WillOnce([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream, Read)
+      .WillOnce([&seq] {
+        return seq.PushBack("Read1").then([](auto) {
+          return std::make_optional(
+              MakeDataChunk(1, 0, "part1", /*range_end=*/false));
+        });
+      })
+      .WillOnce([&seq] {
+        return seq.PushBack("Read2").then([](auto) {
+          return std::make_optional(
+              MakeDataChunk(1, 5, "part2", /*range_end=*/true));
+        });
+      })
+      .WillOnce([&seq] {
+        return seq.PushBack("Read3").then(
+            [](auto) { return std::optional<Response>{}; });
+      });
+  EXPECT_CALL(*stream, Cancel).WillRepeatedly([&cancels] { ++cancels; });
+  EXPECT_CALL(*stream, Finish).Times(AtMost(1)).WillRepeatedly([] {
+    return make_ready_future(Status{});
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).Times(0);
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(1000)),
+      [] { return true; }, MakeConfig());
+  tested->Start(Response{});
+
+  auto reader = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1U);
+  EXPECT_EQ(TimerAt(0)->delay, ms(1000));
+
+  // Progress at t=600ms updates last_progress without churning timers.
+  clock_->AdvanceTime(ms(600));
+  seq.PopFront().set_value(true);
+  EXPECT_EQ(FlattenRead(reader->Read().get()), "part1");
+  EXPECT_EQ(TimerCount(), 1U);
+
+  // Original timer fires at t=1000ms: only 400ms elapsed since last progress,
+  // so it must NOT cancel and must re-arm for remaining 600ms.
+  clock_->AdvanceTime(ms(400));
+  TimerAt(0)->Fire();
+  EXPECT_EQ(cancels.load(), 0);
+  ASSERT_EQ(TimerCount(), 2U);
+  EXPECT_EQ(TimerAt(1)->delay, ms(600));
+
+  // Second chunk arrives at t=1400ms and completes the range.
+  clock_->AdvanceTime(ms(400));
+  seq.PopFront().set_value(true);
+  EXPECT_EQ(FlattenRead(reader->Read().get()), "part2");
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(IsOk()));
+  EXPECT_EQ(cancels.load(), 0);
+  EXPECT_TRUE(TimerAt(1)->cancelled->load());
+
+  tested->Cancel();
+  TimerAt(1)->CompleteCancelled();
+  seq.PopFront().set_value(true);
+}
+
+TEST_F(StallRecoveryTest, GuardrailsEnforceLimitsAndReleaseSlots) {
+  InstallTimerCapture();
+  // max_concurrent=1, max_total=2, rate_limit=0 (disabled).
+  auto limiter = std::make_shared<storage::internal::HedgeLimiter>(
+      0.0, 0.0, /*max_concurrent=*/1, /*max_total=*/2, clock_);
+
+  auto make_stalling_stream = [](AsyncSequencer<bool>& seq,
+                                 std::atomic<int>& cancel_count,
+                                 std::string prefix) {
+    auto s = std::make_unique<MockStream>();
+    EXPECT_CALL(*s, Write).WillRepeatedly(
+        [](Request const&, auto) { return make_ready_future(true); });
+    EXPECT_CALL(*s, Read).WillRepeatedly([&seq, prefix] {
+      return seq.PushBack(prefix + ".Read").then([](auto) {
+        return std::optional<Response>{};
+      });
+    });
+    EXPECT_CALL(*s, Cancel).WillRepeatedly([&cancel_count] { ++cancel_count; });
+    EXPECT_CALL(*s, Finish).WillRepeatedly([&seq, prefix] {
+      return seq.PushBack(prefix + ".Finish").then([](auto) {
+        return Status(StatusCode::kCancelled, "stall");
+      });
+    });
+    return s;
+  };
+
+  AsyncSequencer<bool> seq1;
+  AsyncSequencer<bool> seq2;
+  std::atomic<int> cancels1{0};
+  std::atomic<int> cancels2{0};
+
+  promise<StatusOr<OpenStreamResult>> resume1_promise;
+  MockFactory factory1;
+  EXPECT_CALL(factory1, Call).WillOnce([&](Request const&) {
+    return resume1_promise.get_future();
+  });
+
+  MockFactory factory2;
+  EXPECT_CALL(factory2, Call)
+      .WillOnce([](Request const& req) {
+        EXPECT_EQ(req.read_ranges_size(), 1);
+        // Permanent error during resume2 must still release the concurrency
+        // slot.
+        return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+      })
+      .WillRepeatedly([](Request const& req) {
+        // `OnFinish()` calls `AssurePendingStreamQueued()` with an empty
+        // request after removing the failed stream.
+        EXPECT_EQ(req.read_ranges_size(), 0);
+        return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+      });
+
+  auto d1 = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory1.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(make_stalling_stream(seq1, cancels1, "D1")),
+      StallOptions(ms(1000)), [] { return true; }, MakeConfig(limiter));
+  auto d2 = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory2.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(make_stalling_stream(seq2, cancels2, "D2")),
+      StallOptions(ms(1000)), [] { return true; }, MakeConfig(limiter));
+  d1->Start(Response{});
+  d2->Start(Response{});
+
+  auto r1 = d1->Read({0, 10});  // Timer 0
+  auto r2 = d2->Read({0, 10});  // Timer 1
+  ASSERT_EQ(TimerCount(), 2U);
+
+  // D1 stalls and acquires the sole concurrency slot (total=1/2).
+  clock_->AdvanceTime(ms(1000));
+  TimerAt(0)->Fire();
+  EXPECT_EQ(cancels1.load(), 1);
+  seq1.PopFront().set_value(true);  // D1.Read -> nullopt
+  seq1.PopFront().set_value(
+      true);  // D1.Finish -> kCancelled -> Resume in flight
+
+  // D2 stalls while D1's slot is held -> denied by max_concurrent=1 and
+  // re-armed.
+  TimerAt(1)->Fire();
+  EXPECT_EQ(cancels2.load(), 0);
+  ASSERT_EQ(TimerCount(), 3U);  // Timer 2 = D2 retry timer
+
+  // Complete D1's resume -> releases concurrency slot!
+  auto d1_replacement = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*d1_replacement, Read).WillByDefault([&seq1] {
+    return seq1.PushBack("D1.NewRead").then([](auto) {
+      return std::make_optional(MakeDataChunk(1, 0, "0123456789", true));
+    });
+  });
+  resume1_promise.set_value(OpenStreamResult{
+      std::make_shared<OpenStream>(std::move(d1_replacement)), Response{}});
+  ASSERT_EQ(TimerCount(), 4U);  // Timer 3 = D1 replacement timer
+
+  // Now D2's re-armed timer fires -> acquires slot (total=2/2 = budget spent!).
+  TimerAt(2)->Fire();
+  EXPECT_EQ(cancels2.load(), 1);
+  EXPECT_TRUE(limiter->IsTotalBudgetSpent());
+  seq2.PopFront().set_value(true);  // D2.Read
+  seq2.PopFront().set_value(
+      true);  // D2.Finish -> Resume fails with PermanentError
+  EXPECT_THAT(r2->Read().get(),
+              VariantWith<Status>(StatusIs(PermanentError().code())));
+
+  // Verify total budget spent prevents any new timer from arming on a 3rd
+  // descriptor.
+  auto d3_read_promise = std::make_shared<promise<std::optional<Response>>>();
+  auto d3_stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*d3_stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*d3_stream, Read).WillByDefault([d3_read_promise] {
+    return d3_read_promise->get_future();
+  });
+  MockFactory factory3;
+  EXPECT_CALL(factory3, Call).Times(0);
+  auto d3 = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory3.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(d3_stream)),
+      StallOptions(ms(1000)), [] { return true; }, MakeConfig(limiter));
+  d3->Start(Response{});
+  auto r3 = d3->Read({0, 10});
+  EXPECT_EQ(TimerCount(), 4U);  // No timer armed when total budget is spent.
+
+  d1->Cancel();
+  d2->Cancel();
+  d3->Cancel();
+  d3_read_promise->set_value(std::nullopt);
+  TimerAt(3)->CompleteCancelled();
+  while (!seq1.empty()) seq1.PopFront().set_value(false);
+}
+
+TEST_F(StallRecoveryTest, RateLimitAndCancelSlotRelease) {
+  InstallTimerCapture();
+  // 1 recovery/sec, burst 1, max_concurrent=1.
+  auto limiter = std::make_shared<storage::internal::HedgeLimiter>(
+      1.0, 1.0, /*max_concurrent=*/1, /*max_total=*/0, clock_);
+
+  AsyncSequencer<bool> seq;
+  std::atomic<int> cancels{0};
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([&seq] {
+    return seq.PushBack("Read").then(
+        [](auto) { return std::optional<Response>{}; });
+  });
+  ON_CALL(*stream, Cancel).WillByDefault([&cancels] { ++cancels; });
+  ON_CALL(*stream, Finish).WillByDefault([&seq] {
+    return seq.PushBack("Finish").then(
+        [](auto) { return Status(StatusCode::kCancelled, "stall"); });
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).Times(0);
+
+  auto d = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(500)),
+      [] { return true; }, MakeConfig(limiter));
+  d->Start(Response{});
+  auto r = d->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1U);
+
+  // Trigger stall -> consumes both concurrency slot and rate token.
+  clock_->AdvanceTime(ms(500));
+  TimerAt(0)->Fire();
+  EXPECT_EQ(cancels.load(), 1);
+  // Both concurrency slot and rate token are spent.
+  EXPECT_FALSE(limiter->TryAcquireHedgeToken());
+
+  // Cancel descriptor while recovery hasn't even finished -> concurrency slot
+  // MUST be released immediately (rate token still empty until clock advances).
+  d->Cancel();
+  EXPECT_FALSE(
+      limiter->TryAcquireHedgeToken());  // Still rate-limited at t=500ms
+  clock_->AdvanceTime(ms(1000));         // Refill 1 rate token
+  EXPECT_TRUE(limiter->TryAcquireHedgeToken());  // Succeeds -> no slot leak!
+  limiter->ReleaseHedgeSlot();
+
+  while (!seq.empty()) seq.PopFront().set_value(false);
+}
+
+TEST_F(StallRecoveryTest, PerStreamCapStopsInfiniteRecovery) {
+  InstallTimerCapture();
+  AsyncSequencer<bool> seq;
+  std::atomic<int> cancels{0};
+
+  auto make_stream = [&](std::string tag) {
+    auto s = std::make_unique<::testing::NiceMock<MockStream>>();
+    ON_CALL(*s, Write).WillByDefault(
+        [](Request const&, auto) { return make_ready_future(true); });
+    ON_CALL(*s, Read).WillByDefault([&seq, tag] {
+      return seq.PushBack(tag + ".Read").then([](auto) {
+        return std::optional<Response>{};
+      });
+    });
+    ON_CALL(*s, Cancel).WillByDefault([&cancels] { ++cancels; });
+    ON_CALL(*s, Finish).WillByDefault([&seq, tag] {
+      return seq.PushBack(tag + ".Finish").then([](auto) {
+        return Status(StatusCode::kCancelled, "stall");
+      });
+    });
+    return std::make_shared<OpenStream>(std::move(s));
+  };
+
+  int resume_calls = 0;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).Times(2).WillRepeatedly([&](Request const&) {
+    ++resume_calls;
+    return make_ready_future(StatusOr<OpenStreamResult>(OpenStreamResult{
+        make_stream("S" + std::to_string(resume_calls + 1)), Response{}}));
+  });
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{}, make_stream("S1"),
+      StallOptions(ms(500), /*max_per_stream=*/2), [] { return true; },
+      MakeConfig());
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 100});
+
+  // Recovery #1
+  ASSERT_EQ(TimerCount(), 1U);
+  clock_->AdvanceTime(ms(500));
+  TimerAt(0)->Fire();
+  seq.PopFront().set_value(true);  // S1.Read
+  seq.PopFront().set_value(true);  // S1.Finish -> S2 installed
+
+  // Recovery #2
+  ASSERT_EQ(TimerCount(), 2U);
+  clock_->AdvanceTime(ms(500));
+  TimerAt(1)->Fire();
+  seq.PopFront().set_value(true);  // S2.Read
+  seq.PopFront().set_value(true);  // S2.Finish -> S3 installed
+
+  // Per-stream cap (2) reached: S3 must NOT arm a 3rd stall timer!
+  EXPECT_EQ(TimerCount(), 2U);
+  EXPECT_EQ(resume_calls, 2);
+
+  tested->Cancel();
+  while (!seq.empty()) seq.PopFront().set_value(false);
+}
+
+TEST_F(StallRecoveryTest, PermanentErrorDuringStallRecoveryDoesNotLoop) {
+  InstallTimerCapture();
+  auto limiter = std::make_shared<storage::internal::HedgeLimiter>(
+      0.0, 0.0, /*max_concurrent=*/1, /*max_total=*/0, clock_);
+
+  AsyncSequencer<bool> seq;
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([&seq] {
+    return seq.PushBack("Read").then(
+        [](auto) { return std::optional<Response>{}; });
+  });
+  ON_CALL(*stream, Finish).WillByDefault([&seq] {
+    return seq.PushBack("Finish").then(
+        [](auto) { return Status(StatusCode::kCancelled, "stall"); });
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([](Request const& req) {
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+  });
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(500)),
+      [] { return true; }, MakeConfig(limiter));
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 10});
+
+  ASSERT_EQ(TimerCount(), 1U);
+  clock_->AdvanceTime(ms(500));
+  TimerAt(0)->Fire();
+
+  seq.PopFront().set_value(true);  // Read -> nullopt
+  seq.PopFront().set_value(
+      true);  // Finish -> kCancelled -> factory -> PermanentError
+
+  EXPECT_THAT(reader->Read().get(),
+              VariantWith<Status>(StatusIs(PermanentError().code())));
+  // Concurrency slot must have been released after giving up.
+  EXPECT_TRUE(limiter->TryAcquireHedgeToken());
+  limiter->ReleaseHedgeSlot();
+}
+
+TEST_F(StallRecoveryTest, AdaptiveThresholdRelaxesAndOverloadCooldownDefers) {
+  InstallTimerCapture();
+  // Base 1000ms, max 30000ms, multiplier 5.0, overload cooldown 5000ms.
+  auto threshold = std::make_shared<AdaptiveStallThreshold>(
+      ms(1000), ms(30000), /*multiplier=*/5.0, ms(5000), clock_);
+
+  AsyncSequencer<bool> seq;
+  std::atomic<int> cancels{0};
+  int chunk_num = 0;
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([&seq, &chunk_num] {
+    int const idx = chunk_num++;
+    return seq.PushBack("Read" + std::to_string(idx)).then([idx](auto) {
+      if (idx < static_cast<int>(AdaptiveStallThreshold::kMinSamples)) {
+        return std::make_optional(MakeDataChunk(1, idx, "x", false));
+      }
+      return std::optional<Response>{};
+    });
+  });
+  ON_CALL(*stream, Cancel).WillByDefault([&cancels] { ++cancels; });
+  ON_CALL(*stream, Finish).WillByDefault([&seq] {
+    return seq.PushBack("Finish").then(
+        [](auto) { return Status(StatusCode::kCancelled, "stall"); });
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call)
+      .WillOnce([](Request const& req) {
+        EXPECT_EQ(req.read_ranges_size(), 1);
+        return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+      })
+      .WillRepeatedly([](Request const& req) {
+        EXPECT_EQ(req.read_ranges_size(), 0);
+        return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+      });
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(1000)),
+      [] { return true; }, MakeConfig(nullptr, threshold));
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 1000});
+  ASSERT_EQ(TimerCount(), 1U);
+
+  // Feed 64 chunks with 400ms gaps -> P99 = 400ms -> adaptive timeout = 2000ms.
+  for (std::size_t i = 0; i < AdaptiveStallThreshold::kMinSamples; ++i) {
+    clock_->AdvanceTime(ms(400));
+    seq.PopFront().set_value(true);
+    EXPECT_EQ(FlattenRead(reader->Read().get()), "x");
+  }
+  EXPECT_EQ(threshold->EffectiveTimeout(), ms(2000));
+
+  // Stall for 1500ms (> base 1000ms, < adaptive 2000ms): must NOT cancel,
+  // must re-arm for remaining 500ms!
+  clock_->AdvanceTime(ms(1500));
+  TimerAt(0)->Fire();
+  EXPECT_EQ(cancels.load(), 0);
+  ASSERT_EQ(TimerCount(), 2U);
+  EXPECT_EQ(TimerAt(1)->delay, ms(500));
+
+  // An unrelated stream hitting routine transport UNAVAILABLE must NOT
+  // suppress stall recovery across the connection.
+  {
+    auto unavail_stream = std::make_unique<::testing::NiceMock<MockStream>>();
+    EXPECT_CALL(*unavail_stream, Read).WillOnce([] {
+      return make_ready_future(std::optional<Response>{});
+    });
+    EXPECT_CALL(*unavail_stream, Finish).WillOnce([] {
+      return make_ready_future(Status(StatusCode::kUnavailable, "goaway"));
+    });
+    MockFactory unused_factory;
+    EXPECT_CALL(unused_factory, Call)
+        .Times(AtMost(1))
+        .WillRepeatedly([](Request const& req) {
+          EXPECT_EQ(req.read_ranges_size(), 0);
+          return make_ready_future(
+              StatusOr<OpenStreamResult>(PermanentError()));
+        });
+    auto other = std::make_shared<ObjectDescriptorImpl>(
+        NoResume(), unused_factory.AsStdFunction(), OpenStreamFactory{},
+        google::storage::v2::BidiReadObjectSpec{},
+        std::make_shared<OpenStream>(std::move(unavail_stream)),
+        StallOptions(ms(1000)), [] { return true; },
+        MakeConfig(nullptr, threshold));
+    other->Start(Response{});
+    EXPECT_FALSE(threshold->IsOverloaded());
+  }
+
+  // Another stream on the same connection hits RESOURCE_EXHAUSTED -> triggers
+  // backend overload cooldown (5000ms) on the shared `threshold`.
+  auto overloaded_stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  EXPECT_CALL(*overloaded_stream, Read).WillOnce([] {
+    return make_ready_future(std::optional<Response>{});
+  });
+  EXPECT_CALL(*overloaded_stream, Finish).WillOnce([] {
+    return make_ready_future(
+        Status(StatusCode::kResourceExhausted, "overloaded"));
+  });
+  MockFactory unused_factory;
+  EXPECT_CALL(unused_factory, Call)
+      .Times(AtMost(1))
+      .WillRepeatedly([](Request const& req) {
+        EXPECT_EQ(req.read_ranges_size(), 0);
+        return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+      });
+  auto other = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), unused_factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(overloaded_stream)),
+      StallOptions(ms(1000)), [] { return true; },
+      MakeConfig(nullptr, threshold));
+  other->Start(Response{});
+  EXPECT_TRUE(threshold->IsOverloaded());
+
+  // Advance 1000ms (total elapsed 2500ms >= 2000ms), fire timer 1:
+  // still within 5000ms overload cooldown -> must defer, NOT cancel!
+  clock_->AdvanceTime(ms(1000));
+  TimerAt(1)->Fire();
+  EXPECT_EQ(cancels.load(), 0);
+  ASSERT_EQ(TimerCount(), 3U);
+  EXPECT_EQ(TimerAt(2)->delay, ms(4000));
+
+  // Advance past remaining 4000ms cooldown -> cooldown expires -> cancels!
+  clock_->AdvanceTime(ms(4000));
+  EXPECT_FALSE(threshold->IsOverloaded());
+  TimerAt(2)->Fire();
+  EXPECT_EQ(cancels.load(), 1);
+
+  seq.PopFront().set_value(true);  // Read -> nullopt
+  seq.PopFront().set_value(true);  // Finish -> kCancelled -> factory fails
+  EXPECT_THAT(reader->Read().get(),
+              VariantWith<Status>(StatusIs(PermanentError().code())));
+}
+
+TEST_F(StallRecoveryTest, ConcurrentCancelDuringInFlightTimerAndRecovery) {
+  auto limiter = std::make_shared<storage::internal::HedgeLimiter>(
+      0.0, 0.0, /*max_concurrent=*/4, /*max_total=*/0, clock_);
+
+  for (int iter = 0; iter < 16; ++iter) {
+    {
+      std::lock_guard<std::mutex> lk(timers_mu_);
+      timers_.clear();
+    }
+    InstallTimerCapture();
+
+    auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+    auto read_promise = std::make_shared<promise<std::optional<Response>>>();
+    ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+      return make_ready_future(true);
+    });
+    ON_CALL(*stream, Read).WillByDefault([read_promise] {
+      return read_promise->get_future();
+    });
+    ON_CALL(*stream, Finish).WillByDefault([] {
+      return make_ready_future(Status(StatusCode::kCancelled, "cancelled"));
+    });
+
+    MockFactory factory;
+    ON_CALL(factory, Call).WillByDefault([](Request const&) {
+      return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+    });
+
+    auto tested = std::make_shared<ObjectDescriptorImpl>(
+        NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+        google::storage::v2::BidiReadObjectSpec{},
+        std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(100)),
+        [] { return true; }, MakeConfig(limiter));
+    tested->Start(Response{});
+    auto reader = tested->Read({0, 10});
+    ASSERT_EQ(TimerCount(), 1U);
+    auto timer = TimerAt(0);
+    clock_->AdvanceTime(ms(200));
+
+    // Race timer firing against Cancel() on two threads.
+    std::thread t1([&] { timer->Fire(); });
+    std::thread t2([&] { tested->Cancel(); });
+    t1.join();
+    t2.join();
+
+    read_promise->set_value(std::nullopt);
+    tested.reset();
+  }
+
+  // Verify zero concurrency slots leaked across all 16 concurrent races.
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(limiter->TryAcquireHedgeToken());
+  }
+  EXPECT_FALSE(limiter->TryAcquireHedgeToken());
+  for (int i = 0; i < 4; ++i) limiter->ReleaseHedgeSlot();
+}
+
+TEST_F(StallRecoveryTest,
+       StopOnConsecutiveErrorsDoesNotDuplicateFailedStallResume) {
+  InstallTimerCapture();
+  auto limiter = std::make_shared<storage::internal::HedgeLimiter>(
+      0.0, 0.0, /*max_concurrent=*/1, /*max_total=*/0, clock_);
+  auto threshold = std::make_shared<AdaptiveStallThreshold>(
+      ms(100), ms(30000), /*multiplier=*/0.0, ms(5000), clock_);
+
+  AsyncSequencer<bool> seq;
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([&seq] {
+    return seq.PushBack("Read").then(
+        [](auto) { return std::optional<Response>{}; });
+  });
+  ON_CALL(*stream, Finish).WillByDefault([&seq] {
+    return seq.PushBack("Finish").then(
+        [](auto) { return Status(StatusCode::kCancelled, "stall"); });
+  });
+
+  // Under the default `StopOnConsecutiveErrorsResumePolicy`, a failed
+  // stall-recovery re-open must NOT fall through and trigger a duplicate
+  // second `Resume()` for the failed range.
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([](Request const& req) {
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    return make_ready_future(StatusOr<OpenStreamResult>(
+        Status(StatusCode::kUnavailable, "reopen failed")));
+  });
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      storage::StopOnConsecutiveErrorsResumePolicy()(), factory.AsStdFunction(),
+      OpenStreamFactory{}, google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(100)),
+      [] { return true; }, MakeConfig(limiter, threshold));
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 100});
+  ASSERT_EQ(TimerCount(), 1U);
+
+  clock_->AdvanceTime(ms(150));
+  TimerAt(0)->Fire();
+  seq.PopFront().set_value(true);  // Read -> nullopt
+  seq.PopFront().set_value(
+      true);  // Finish -> kCancelled -> factory fails
+
+  // Stall-recovery re-open UNAVAILABLE must record overload cooldown AND fail
+  // the reader immediately without launching a duplicate Resume().
+  EXPECT_THAT(reader->Read().get(),
+              VariantWith<Status>(StatusIs(StatusCode::kUnavailable)));
+  EXPECT_TRUE(threshold->IsOverloaded());
+  // Concurrency slot must be released.
+  EXPECT_TRUE(limiter->TryAcquireHedgeToken());
+  limiter->ReleaseHedgeSlot();
+}
+
+TEST_F(StallRecoveryTest, CancelOnLiveDescriptorWithSyncReadDoesNotDeadlock) {
+  InstallTimerCapture();
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  auto read_promise = std::make_shared<promise<std::optional<Response>>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([read_promise] {
+    return read_promise->get_future();
+  });
+  // Synchronous completion inside Cancel() must not self-deadlock on `mu_`.
+  EXPECT_CALL(*stream, Cancel).WillOnce([read_promise] {
+    read_promise->set_value(std::nullopt);
+  });
+  ON_CALL(*stream, Finish).WillByDefault([] {
+    return make_ready_future(Status(StatusCode::kCancelled, "cancelled"));
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).Times(0);
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(100)),
+      [] { return true; }, MakeConfig());
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 10});
+  tested->Cancel();
+  EXPECT_FALSE(tested->IsOpen());
+}
+
+TEST_F(StallRecoveryTest, CancelCancelsInFlightStallResumeFuture) {
+  InstallTimerCapture();
+  auto limiter = std::make_shared<storage::internal::HedgeLimiter>(
+      0.0, 0.0, /*max_concurrent=*/1, /*max_total=*/0, clock_);
+
+  AsyncSequencer<bool> seq;
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([&seq] {
+    return seq.PushBack("Read").then(
+        [](auto) { return std::optional<Response>{}; });
+  });
+  ON_CALL(*stream, Finish).WillByDefault([&seq] {
+    return seq.PushBack("Finish").then(
+        [](auto) { return Status(StatusCode::kCancelled, "stall"); });
+  });
+
+  std::atomic<bool> resume_cancelled{false};
+  promise<StatusOr<OpenStreamResult>> resume_promise(
+      [&resume_cancelled] { resume_cancelled.store(true); });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const&) {
+    return resume_promise.get_future();
+  });
+
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(100)),
+      [] { return true; }, MakeConfig(limiter));
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 100});
+  ASSERT_EQ(TimerCount(), 1U);
+
+  clock_->AdvanceTime(ms(150));
+  TimerAt(0)->Fire();
+  seq.PopFront().set_value(true);  // Read -> nullopt
+  seq.PopFront().set_value(
+      true);  // Finish -> kCancelled -> factory pending
+
+  EXPECT_FALSE(resume_cancelled.load());
+  tested->Cancel();
+  EXPECT_TRUE(resume_cancelled.load());
+
+  // Concurrency slot released by Cancel().
+  EXPECT_TRUE(limiter->TryAcquireHedgeToken());
+  limiter->ReleaseHedgeSlot();
+
+  // Even if the cancelled resume resolves later after destruction, it must
+  // cancel the returned stream without crashing.
+  tested.reset();
+  auto orphan_stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  EXPECT_CALL(*orphan_stream, Cancel).Times(1);
+  resume_promise.set_value(OpenStreamResult{
+      std::make_shared<OpenStream>(std::move(orphan_stream)), Response{}});
+}
+
+TEST_F(StallRecoveryTest, NonOkTimerCompletionClearsArmedState) {
+  int timer_calls = 0;
+  std::shared_ptr<TimerHandle> second_timer;
+  EXPECT_CALL(*mock_cq_, MakeRelativeTimer)
+      .WillOnce([&timer_calls](std::chrono::nanoseconds) {
+        ++timer_calls;
+        return make_ready_future(
+            StatusOr<std::chrono::system_clock::time_point>(
+                Status(StatusCode::kCancelled, "cq hiccup")));
+      })
+      .WillOnce([&timer_calls, &second_timer](std::chrono::nanoseconds d) {
+        ++timer_calls;
+        second_timer = std::make_shared<TimerHandle>();
+        second_timer->delay = std::chrono::duration_cast<ms>(d);
+        second_timer->cancelled = std::make_shared<std::atomic<bool>>(false);
+        second_timer->p = std::make_shared<
+            promise<StatusOr<std::chrono::system_clock::time_point>>>(
+            [c = second_timer->cancelled] { c->store(true); });
+        return second_timer->p->get_future();
+      });
+
+  AsyncSequencer<bool> seq;
+  std::atomic<int> cancels{0};
+  auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stream, Read).WillByDefault([&seq] {
+    return seq.PushBack("Read").then([](auto) {
+      return std::make_optional(MakeDataChunk(1, 0, "a", false));
+    });
+  });
+  ON_CALL(*stream, Cancel).WillByDefault([&cancels] { ++cancels; });
+
+  MockFactory factory;
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream)), StallOptions(ms(100)),
+      [] { return true; }, MakeConfig());
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 10});
+  EXPECT_EQ(timer_calls, 1);
+
+  // First timer failed synchronously with non-OK -> armed flag must be cleared
+  // so receiving the next partial chunk re-arms a fresh stall timer.
+  seq.PopFront().set_value(true);
+  EXPECT_EQ(FlattenRead(reader->Read().get()), "a");
+  ASSERT_EQ(timer_calls, 2);
+  ASSERT_NE(second_timer, nullptr);
+
+  clock_->AdvanceTime(ms(150));
+  second_timer->Fire();
+  EXPECT_EQ(cancels.load(), 1);
+  tested->Cancel();
+}
+
+TEST_F(StallRecoveryTest, ZeroOverloadCooldownDisablesSuppression) {
+  InstallTimerCapture();
+  auto threshold = std::make_shared<AdaptiveStallThreshold>(
+      ms(100), ms(30000), /*multiplier=*/0.0, ms(0), clock_);
+
+  auto overloaded_stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  EXPECT_CALL(*overloaded_stream, Read).WillOnce([] {
+    return make_ready_future(std::optional<Response>{});
+  });
+  EXPECT_CALL(*overloaded_stream, Finish).WillOnce([] {
+    return make_ready_future(
+        Status(StatusCode::kResourceExhausted, "throttled"));
+  });
+  MockFactory factory;
+  EXPECT_CALL(factory, Call)
+      .Times(AtMost(1))
+      .WillRepeatedly([](Request const& req) {
+        EXPECT_EQ(req.read_ranges_size(), 0);
+        return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+      });
+  auto other = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(overloaded_stream)),
+      StallOptions(ms(100)), [] { return true; },
+      MakeConfig(nullptr, threshold));
+  other->Start(Response{});
+  EXPECT_FALSE(threshold->IsOverloaded());
+
+  // Because overload cooldown is disabled (0ms), a stalled stream on the same
+  // shared threshold still cancels immediately instead of deferring.
+  std::atomic<int> cancels{0};
+  auto stalled_stream = std::make_unique<::testing::NiceMock<MockStream>>();
+  auto read_promise = std::make_shared<promise<std::optional<Response>>>();
+  ON_CALL(*stalled_stream, Write).WillByDefault([](Request const&, auto) {
+    return make_ready_future(true);
+  });
+  ON_CALL(*stalled_stream, Read).WillByDefault([read_promise] {
+    return read_promise->get_future();
+  });
+  ON_CALL(*stalled_stream, Cancel).WillByDefault([&cancels] { ++cancels; });
+  ON_CALL(*stalled_stream, Finish).WillByDefault([] {
+    return make_ready_future(Status(StatusCode::kCancelled, "stall"));
+  });
+  ::testing::NiceMock<MockFactory> stalled_factory;
+  ON_CALL(stalled_factory, Call).WillByDefault([](Request const&) {
+    return make_ready_future(StatusOr<OpenStreamResult>(PermanentError()));
+  });
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), stalled_factory.AsStdFunction(), OpenStreamFactory{},
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stalled_stream)),
+      StallOptions(ms(100)), [] { return true; },
+      MakeConfig(nullptr, threshold));
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1U);
+  clock_->AdvanceTime(ms(150));
+  TimerAt(0)->Fire();
+  EXPECT_EQ(cancels.load(), 1);
+  read_promise->set_value(std::nullopt);
+  tested->Cancel();
+}
+
+TEST_F(StallRecoveryTest, StaleResumeAttachDoesNotCancelNestedResume) {
+  for (int iter = 0; iter < 16; ++iter) {
+    auto stream = std::make_unique<::testing::NiceMock<MockStream>>();
+    auto read_promise = std::make_shared<promise<std::optional<Response>>>();
+    ON_CALL(*stream, Write).WillByDefault([](Request const&, auto) {
+      return make_ready_future(true);
+    });
+    ON_CALL(*stream, Read).WillByDefault([read_promise] {
+      return read_promise->get_future();
+    });
+    ON_CALL(*stream, Finish).WillByDefault([] {
+      return make_ready_future(Status(StatusCode::kUnavailable, "reset"));
+    });
+
+    std::atomic<int> second_resume_cancelled{0};
+    auto second_promise = std::make_shared<promise<StatusOr<OpenStreamResult>>>(
+        [&second_resume_cancelled] { ++second_resume_cancelled; });
+    std::thread racer;
+
+    MockFactory factory;
+    EXPECT_CALL(factory, Call)
+        // Resume #1 fails asynchronously from another thread right as
+        // Resume() #1 returns its future, racing with Resume() #1's attach
+        // step while Resume() #2 installs `second_promise`.
+        .WillOnce([&racer](Request const&) {
+          auto p1 = std::make_shared<promise<StatusOr<OpenStreamResult>>>();
+          auto f1 = p1->get_future();
+          racer = std::thread([p1 = std::move(p1)]() mutable {
+            p1->set_value(Status(StatusCode::kUnavailable, "r1 failed"));
+          });
+          return f1;
+        })
+        .WillOnce([second_promise](Request const&) {
+          return second_promise->get_future();
+        });
+
+    auto tested = std::make_shared<ObjectDescriptorImpl>(
+        storage::LimitedErrorCountResumePolicy(3)(), factory.AsStdFunction(),
+        google::storage::v2::BidiReadObjectSpec{},
+        std::make_shared<OpenStream>(std::move(stream)),
+        Options{}.set<storage::EnableMultiStreamOptimizationOption>(false));
+    tested->Start(Response{});
+    auto reader = tested->Read({0, 5});
+
+    // Trigger Resume #1 -> races with thread failing Resume #1 -> Resume #2.
+    read_promise->set_value(std::nullopt);
+    if (racer.joinable()) racer.join();
+
+    // Resume #1's late attach must NOT have cancelled live Resume #2!
+    EXPECT_EQ(second_resume_cancelled.load(), 0);
+
+    // Complete Resume #2 cleanly with the requested data; keep the replacement
+    // stream parked so it does not trigger a third clean-close resume.
+    auto replacement_read =
+        std::make_shared<promise<std::optional<Response>>>();
+    auto replacement = std::make_unique<::testing::NiceMock<MockStream>>();
+    ON_CALL(*replacement, Read).WillByDefault([replacement_read] {
+      return replacement_read->get_future();
+    });
+    ON_CALL(*replacement, Finish).WillByDefault([] {
+      return make_ready_future(Status{});
+    });
+    second_promise->set_value(OpenStreamResult{
+        std::make_shared<OpenStream>(std::move(replacement)),
+        MakeDataChunk(1, 0, "hello", true)});
+    EXPECT_EQ(FlattenRead(reader->Read().get()), "hello");
+    tested->Cancel();
+    replacement_read->set_value(std::nullopt);
+  }
 }
 
 }  // namespace

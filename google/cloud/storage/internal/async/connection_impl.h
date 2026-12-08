@@ -20,8 +20,10 @@
 #include "google/cloud/storage/async/reader_connection.h"
 #include "google/cloud/storage/async/rewriter_connection.h"
 #include "google/cloud/storage/idempotency_policy.h"
+#include "google/cloud/storage/internal/async/adaptive_stall_threshold.h"
 #include "google/cloud/storage/internal/async/reader_connection_factory.h"
 #include "google/cloud/storage/internal/hash_function.h"
+#include "google/cloud/storage/internal/hedge_limiter.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/storage/retry_policy.h"
 #include "google/cloud/async_streaming_read_write_rpc.h"
@@ -149,6 +151,8 @@ class AsyncConnectionImpl
   std::shared_ptr<StorageStub> stub_;
   Options options_;
   google::cloud::internal::InvocationIdGenerator invocation_id_generator_;
+  std::shared_ptr<storage::internal::HedgeLimiter> stall_recovery_limiter_;
+  std::shared_ptr<AdaptiveStallThreshold> stall_threshold_;
 };
 
 /// Create a connection and the default stub.

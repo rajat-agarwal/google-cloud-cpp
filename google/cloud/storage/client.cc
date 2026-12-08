@@ -707,6 +707,33 @@ Options DefaultOptions(Options opts) {
   if (!o.has<storage_experimental::MaxReadHedgesOption>()) {
     o.set<storage_experimental::MaxReadHedgesOption>(2);
   }
+  if (!o.has<storage_experimental::ActiveReadStallTimeoutOption>()) {
+    o.set<storage_experimental::ActiveReadStallTimeoutOption>(
+        std::chrono::milliseconds(0));
+  }
+  if (!o.has<storage_experimental::AdaptiveReadStallMultiplierOption>()) {
+    o.set<storage_experimental::AdaptiveReadStallMultiplierOption>(0.0);
+  }
+  if (!o.has<storage_experimental::MaxActiveReadStallTimeoutOption>()) {
+    o.set<storage_experimental::MaxActiveReadStallTimeoutOption>(
+        std::chrono::milliseconds(30000));
+  }
+  if (!o.has<storage_experimental::StallRecoveryOverloadCooldownOption>()) {
+    o.set<storage_experimental::StallRecoveryOverloadCooldownOption>(
+        std::chrono::milliseconds(5000));
+  }
+  if (!o.has<storage_experimental::MaxTotalStallRecoveriesOption>()) {
+    o.set<storage_experimental::MaxTotalStallRecoveriesOption>(0);
+  }
+  if (!o.has<storage_experimental::StallRecoveryRateLimitOption>()) {
+    o.set<storage_experimental::StallRecoveryRateLimitOption>(0.0);
+  }
+  if (!o.has<storage_experimental::MaxConcurrentStallRecoveriesOption>()) {
+    o.set<storage_experimental::MaxConcurrentStallRecoveriesOption>(0);
+  }
+  if (!o.has<storage_experimental::MaxStallRecoveriesPerStreamOption>()) {
+    o.set<storage_experimental::MaxStallRecoveriesPerStreamOption>(8);
+  }
 
   auto logging = GetEnv("CLOUD_STORAGE_ENABLE_TRACING");
   if (logging) {

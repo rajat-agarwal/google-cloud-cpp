@@ -31,12 +31,15 @@
 #include "google/cloud/storage/options.h"
 #include "google/cloud/grpc_error_delegate.h"
 #include "google/cloud/internal/opentelemetry.h"
+#include "google/cloud/log.h"
 #include "google/rpc/status.pb.h"
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace google {
 namespace cloud {
@@ -83,6 +86,16 @@ std::string_view CacheStatusToString(InitialReadRangesCacheStatus status) {
   return "INVALID_STATUS";
 }
 
+constexpr int kDefaultMaxStallRecoveriesPerStream = 8;
+
+std::shared_ptr<google::cloud::internal::SteadyClock const> ResolveClock(
+    std::shared_ptr<google::cloud::internal::SteadyClock const> clock,
+    std::shared_ptr<AdaptiveStallThreshold> const& threshold) {
+  if (clock) return clock;
+  if (threshold && threshold->clock()) return threshold->clock();
+  return std::make_shared<google::cloud::internal::SteadyClock>();
+}
+
 }  // namespace
 
 ObjectDescriptorImpl::ObjectDescriptorImpl(
@@ -97,23 +110,44 @@ ObjectDescriptorImpl::ObjectDescriptorImpl(
     : ObjectDescriptorImpl(std::move(resume_policy), std::move(make_stream),
                            OpenStreamFactory{}, std::move(read_object_spec),
                            std::move(stream), std::move(options),
-                           std::move(transport_ok)) {}
+                           std::move(transport_ok), StallRecoveryConfig{}) {}
 
 ObjectDescriptorImpl::ObjectDescriptorImpl(
     std::unique_ptr<storage::ResumePolicy> resume_policy,
     OpenStreamFactory make_stream, OpenStreamFactory make_clean_resume_stream,
     google::storage::v2::BidiReadObjectSpec read_object_spec,
     std::shared_ptr<OpenStream> stream, Options options,
-    std::function<bool()> transport_ok)
+    std::function<bool()> transport_ok, StallRecoveryConfig stall_recovery)
     : resume_policy_prototype_(std::move(resume_policy)),
       make_stream_(std::move(make_stream)),
       make_clean_resume_stream_(std::move(make_clean_resume_stream)),
       read_object_spec_(std::move(read_object_spec)),
       options_(std::move(options)),
       has_initial_read_ranges_(options_.has<ReadRangesOption>()),
-      transport_ok_(std::move(transport_ok)) {
+      transport_ok_(std::move(transport_ok)),
+      cq_(std::move(stall_recovery.cq)),
+      active_stall_timeout_(
+          options_.has<storage_experimental::ActiveReadStallTimeoutOption>()
+              ? options_
+                    .get<storage_experimental::ActiveReadStallTimeoutOption>()
+              : std::chrono::milliseconds(0)),
+      stall_recovery_limiter_(std::move(stall_recovery.limiter)),
+      stall_threshold_(std::move(stall_recovery.threshold)),
+      clock_(StallRecoveryEnabled()
+                 ? ResolveClock(std::move(stall_recovery.clock),
+                                stall_threshold_)
+                 : nullptr),
+      max_stall_recoveries_per_stream_(
+          options_.has<
+              storage_experimental::MaxStallRecoveriesPerStreamOption>()
+              ? options_.get<
+                    storage_experimental::MaxStallRecoveriesPerStreamOption>()
+              : kDefaultMaxStallRecoveriesPerStream) {
   auto initial_read_stream = std::make_shared<ReadStream>(
       std::move(stream), resume_policy_prototype_->clone());
+  if (clock_) {
+    initial_read_stream->last_progress = clock_->Now();
+  }
   // Notify the resume policy that the initial stream was established
   // successfully.
   initial_read_stream->resume_policy->OnStartSuccess();
@@ -164,7 +198,8 @@ void ObjectDescriptorImpl::Start(
   std::shared_ptr<ReadStream> read_stream = it->stream;
   std::shared_ptr<OpenStream> current_stream = read_stream->stream;
   lk.unlock();
-  OnRead(read_stream, current_stream, std::move(first_response));
+  OnRead(read_stream, current_stream, std::move(first_response),
+         /*record_latency=*/false);
   // Acquire lock and queue the background stream if multi-stream optimization
   // is enabled.
   if (options_.get<storage::EnableMultiStreamOptimizationOption>()) {
@@ -183,21 +218,42 @@ bool ObjectDescriptorImpl::IsOpen() const {
 }
 
 void ObjectDescriptorImpl::Cancel() {
-  std::unique_lock<std::mutex> lk(mu_);
-  if (cancelled_) return;
-  cancelled_ = true;
-  if (stream_manager_) stream_manager_->CancelAll();
-  future<StatusOr<OpenStreamResult>> pending_stream =
-      std::move(pending_stream_);
+  std::vector<google::cloud::future<void>> timers_to_cancel;
+  std::vector<std::shared_ptr<OpenStream>> streams_to_cancel;
+  std::vector<StallRecoverySlot> guards_to_release;
+  future<StatusOr<OpenStreamResult>> pending_stream;
   std::unordered_map<std::int64_t, future<void>> pending_opens;
-  pending_opens.swap(pending_opens_);
-  // Cancelling a future may run its continuation inline, and the continuations
-  // acquire `mu_`.
-  lk.unlock();
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_) return;
+    cancelled_ = true;
+    if (stream_manager_) {
+      stream_manager_->ForEach([&](StreamManager::Stream& s) {
+        if (!s.stream) return;
+        if (auto timer = CancelStallTimerLocked(s.stream); timer.valid()) {
+          timers_to_cancel.push_back(std::move(timer));
+        }
+        if (s.stream->stall_recovery_guard) {
+          guards_to_release.push_back(
+              std::move(s.stream->stall_recovery_guard));
+        }
+        if (s.stream->stream) {
+          streams_to_cancel.push_back(s.stream->stream);
+        }
+      });
+    }
+    pending_stream = std::move(pending_stream_);
+    pending_opens.swap(pending_opens_);
+  }
+  // Cancelling a future or stream may run its continuation inline, and the
+  // continuations acquire `mu_`.
+  for (auto& timer : timers_to_cancel) timer.cancel();
   CancelUnusedOpen(std::move(pending_stream));
   for (auto& [id, open] : pending_opens) {
     if (open.valid()) open.cancel();
   }
+  for (auto& stream : streams_to_cancel) stream->Cancel();
+  guards_to_release.clear();
 }
 
 std::optional<google::storage::v2::Object> ObjectDescriptorImpl::metadata()
@@ -275,7 +331,8 @@ void ObjectDescriptorImpl::MakeSubsequentStream() {
           [](StreamManager::Stream const& s) {
             auto const* rs = s.stream.get();
             return rs != nullptr && s.active_ranges.empty() &&
-                   !rs->write_pending && !rs->resuming;
+                   !rs->write_pending && !rs->resuming &&
+                   !rs->stall_recovery_triggered;
           })) {
     return;
   }
@@ -309,6 +366,9 @@ void ObjectDescriptorImpl::OnSubsequentStream(
 
   std::shared_ptr<ReadStream> read_stream = std::make_shared<ReadStream>(
       std::move(stream_result->stream), resume_policy_prototype_->clone());
+  if (clock_) {
+    read_stream->last_progress = clock_->Now();
+  }
   read_stream->resume_policy->OnStartSuccess();
 
   stream_manager_->AddStream(read_stream);
@@ -318,7 +378,8 @@ void ObjectDescriptorImpl::OnSubsequentStream(
 
   std::shared_ptr<OpenStream> new_stream = read_stream->stream;
   lk.unlock();
-  OnRead(read_stream, new_stream, std::move(stream_result->first_response));
+  OnRead(read_stream, new_stream, std::move(stream_result->first_response),
+         /*record_latency=*/false);
 }
 
 std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
@@ -422,19 +483,28 @@ std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
   auto it =
       stream_manager_->GetLeastBusyStream([](StreamManager::Stream const& s) {
         auto const* rs = s.stream.get();
-        return rs != nullptr && !rs->resuming;
+        return rs != nullptr && !rs->resuming && !rs->stall_recovery_triggered;
       });
   if (it == stream_manager_->End()) {
     it = stream_manager_->GetLeastBusyStream();
   }
+  bool const was_idle = it->active_ranges.empty();
   std::shared_ptr<ReadStream> read_stream = it->stream;
   std::int64_t const id = ++read_id_generator_;
   it->active_ranges.emplace(id, range);
+  if (was_idle && clock_) {
+    read_stream->last_progress = clock_->Now();
+  }
+  PendingStallTimer pending_timer;
+  if (StallRecoveryEnabled()) {
+    pending_timer = PrepareStallTimerLocked(it, EffectiveStallTimeout());
+  }
   auto& read_range = *read_stream->next_request.add_read_ranges();
   read_range.set_read_id(id);
   read_range.set_read_offset(p.start);
   read_range.set_read_length(p.length);
   Flush(std::move(lk), read_stream);
+  ScheduleStallTimer(std::move(pending_timer));
 
   if (!internal::TracingEnabled(options_)) {
     return std::unique_ptr<storage::AsyncReaderConnection>(
@@ -581,7 +651,8 @@ void ObjectDescriptorImpl::DoRead(
 void ObjectDescriptorImpl::OnRead(
     std::shared_ptr<ReadStream> const& read_stream,
     std::shared_ptr<OpenStream> const& stream,
-    std::optional<google::storage::v2::BidiReadObjectResponse> response) {
+    std::optional<google::storage::v2::BidiReadObjectResponse> response,
+    bool record_latency) {
   std::unique_lock<std::mutex> lk(mu_);
   // Discard callbacks from stale or removed streams (e.g. if the stream was
   // replaced during reconnection or removed after an error).
@@ -593,6 +664,22 @@ void ObjectDescriptorImpl::OnRead(
   it->stream->read_pending = false;
 
   if (!response) return DoFinish(std::move(lk), read_stream, stream);
+  std::optional<google::cloud::internal::SteadyClock::duration> latency_sample;
+  if (clock_) {
+    auto const now = clock_->Now();
+    if (record_latency && stall_threshold_ &&
+        !response->object_data_ranges().empty() &&
+        it->stream->last_progress.has_value()) {
+      auto const elapsed = now - *it->stream->last_progress;
+      if (elapsed >= google::cloud::internal::SteadyClock::duration::zero()) {
+        latency_sample = elapsed;
+      }
+    }
+    if (!response->object_data_ranges().empty() ||
+        !it->stream->last_progress.has_value()) {
+      it->stream->last_progress = now;
+    }
+  }
   if (response->has_metadata()) {
     metadata_ = std::move(*response->mutable_metadata());
   }
@@ -610,6 +697,10 @@ void ObjectDescriptorImpl::OnRead(
   // Release the lock while notifying the ranges. The notifications may trigger
   // application code, and that code may callback on this class.
   lk.unlock();
+  if (latency_sample.has_value()) {
+    stall_threshold_->RecordLatency(
+        std::chrono::duration_cast<std::chrono::microseconds>(*latency_sample));
+  }
 
   for (auto& range_data : *response->mutable_object_data_ranges()) {
     std::int64_t id = range_data.read_range().read_id();
@@ -648,7 +739,16 @@ void ObjectDescriptorImpl::OnRead(
   auto it_final = stream_manager_->Find(read_stream);
   if (it_final == stream_manager_->End() || !it_final->stream) return;
   stream_manager_->CleanupDoneRanges(it_final);
+  google::cloud::future<void> cancel_timer;
+  PendingStallTimer pending_timer;
+  if (it_final->active_ranges.empty()) {
+    cancel_timer = CancelStallTimerLocked(it_final->stream);
+  } else if (StallRecoveryEnabled()) {
+    pending_timer = PrepareStallTimerLocked(it_final, EffectiveStallTimeout());
+  }
   DoRead(std::move(lk), read_stream);
+  if (cancel_timer.valid()) cancel_timer.cancel();
+  ScheduleStallTimer(std::move(pending_timer));
 }
 
 bool ObjectDescriptorImpl::ApplyPacingAndCheckEviction(std::int64_t id,
@@ -692,11 +792,13 @@ void ObjectDescriptorImpl::DoFinish(
     return;
   }
   it->stream->read_pending = false;
+  auto cancel_timer = CancelStallTimerLocked(it->stream);
   // Assign CurrentStream to a temporary variable to prevent
   // lifetime extension which can cause the lock to be held until the
   // end of the block.
   auto current_stream = it->stream->stream;
   lk.unlock();
+  if (cancel_timer.valid()) cancel_timer.cancel();
   auto pending = current_stream->Finish();
   if (!pending.valid()) return;
   pending.then([w = WeakFromThis(), read_stream, current_stream](auto f) {
@@ -735,9 +837,14 @@ void ObjectDescriptorImpl::OnFinish(
       it->stream->stream != stream) {
     return;
   }
+  auto cancel_timer = CancelStallTimerLocked(it->stream);
+  StallRecoverySlot release_guard = std::move(it->stream->stall_recovery_guard);
   stream_manager_->RemoveStreamAndNotifyRanges(it, status);
   // Since a stream died, we might want to ensure a replacement is queued.
   AssurePendingStreamQueued(lk);
+  lk.unlock();
+  if (cancel_timer.valid()) cancel_timer.cancel();
+  release_guard.Release();
 }
 
 void ObjectDescriptorImpl::Resume(
@@ -750,7 +857,9 @@ void ObjectDescriptorImpl::Resume(
   // Set resuming flag to true to prevent any concurrent Flush() from writing
   // to the dying stream while we establish a new one.
   it->stream->resuming = true;
+  it->stream->stall_recovery_resuming = (kind == ResumeKind::kStallRecovery);
   it->stream->next_request.Clear();
+  auto cancel_timer = CancelStallTimerLocked(it->stream);
   auto current_stream = it->stream->stream;
   // This call needs to happen inside the lock, as it may modify
   // `read_object_spec_`.
@@ -799,6 +908,7 @@ void ObjectDescriptorImpl::Resume(
     factory = &make_clean_resume_stream_;
   }
   lk.unlock();
+  if (cancel_timer.valid()) cancel_timer.cancel();
   if (report) LogTransientRetry("Open/resume", resource, status, attempt);
   TrackPendingOpen(
       (*factory)(std::move(request)),
@@ -831,6 +941,10 @@ void ObjectDescriptorImpl::OnResume(
   // reconnection was in flight.
   google::storage::v2::BidiReadObjectRequest queued_request =
       std::move(it->stream->next_request);
+  int const prev_stall_recoveries = it->stream->stall_recovery_count;
+  // Release any stall-recovery concurrency slot once the replacement stream is
+  // established (released after `lk` unlocks).
+  StallRecoverySlot release_guard = std::move(it->stream->stall_recovery_guard);
 
   // Replace the old stream with the new stream and preserve the existing
   // resume policy so failure budgets and error counts are maintained across
@@ -841,6 +955,10 @@ void ObjectDescriptorImpl::OnResume(
   new_read_stream->write_pending = false;
   new_read_stream->read_pending = false;
   new_read_stream->resuming = false;
+  if (clock_) {
+    new_read_stream->last_progress = clock_->Now();
+  }
+  new_read_stream->stall_recovery_count = prev_stall_recoveries;
   new_read_stream->next_request = std::move(queued_request);
 
   it->stream = new_read_stream;
@@ -849,8 +967,10 @@ void ObjectDescriptorImpl::OnResume(
   // TODO(#15105) - this should be done without release the lock.
   // Flush any queued range requests onto the newly active stream.
   Flush(std::move(lk), new_read_stream);
+  release_guard.Release();
   // Process the first response received during stream establishment.
-  OnRead(new_read_stream, new_stream, std::move(result->first_response));
+  OnRead(new_read_stream, new_stream, std::move(result->first_response),
+         /*record_latency=*/false);
 }
 
 ObjectDescriptorImpl::ResumeKind ObjectDescriptorImpl::ClassifyFinish(
@@ -887,8 +1007,42 @@ ObjectDescriptorImpl::ResumeKind ObjectDescriptorImpl::ClassifyFinish(
     if (it_curr == stream_manager_->End() || !it_curr->stream) {
       return ResumeKind::kRangeError;
     }
+    it_curr->stream->stall_recovery_triggered = false;
+    it_curr->stream->stall_recovery_resuming = false;
     stream_manager_->CleanupDoneRanges(it_curr);
     return ResumeKind::kRangeError;
+  }
+  bool const was_stall_resume = it->stream->stall_recovery_resuming;
+  it->stream->stall_recovery_resuming = false;
+  // Record backend overload signals so connection-wide stall recovery backs off
+  // instead of amplifying load on an overloaded cell. Treat RESOURCE_EXHAUSTED
+  // on any stream finish as overload, and UNAVAILABLE only when a
+  // stall-recovery re-open itself fails (routine gRPC UNAVAILABLE transport
+  // resets on other streams should not suppress stall recovery).
+  if (stall_threshold_ &&
+      (status.code() == StatusCode::kResourceExhausted ||
+       (was_stall_resume && status.code() == StatusCode::kUnavailable))) {
+    stall_threshold_->RecordBackendOverload();
+  }
+  if (was_stall_resume) {
+    // Stall-recovery re-open already exhausted its own retry loop; do not fall
+    // through to `resume_policy->OnFinish()` (which under
+    // `StopOnConsecutiveErrorsResumePolicy` would still return `kContinue` and
+    // launch a duplicate retry loop).
+    return ResumeKind::kNo;
+  }
+  // If this stream finished because active stall recovery intentionally
+  // cancelled it, consume the flag once and resume to re-request the remaining
+  // unread bytes on a fresh stream. If a permanent non-cancellation error
+  // (e.g. NOT_FOUND / PERMISSION_DENIED) raced with our cancellation, do not
+  // attempt a futile re-open.
+  if (it->stream->stall_recovery_triggered) {
+    it->stream->stall_recovery_triggered = false;
+    if (!status.ok() && status.code() != StatusCode::kCancelled &&
+        storage::internal::AsyncStatusTraits::IsPermanentFailure(status)) {
+      return ResumeKind::kNo;
+    }
+    return ResumeKind::kStallRecovery;
   }
   // Pass the original status directly to the resume policy without rewriting
   // status codes (such as StatusCode::kCancelled). This allows custom resume
@@ -899,6 +1053,196 @@ ObjectDescriptorImpl::ResumeKind ObjectDescriptorImpl::ClassifyFinish(
     return ResumeKind::kStreamFailure;
   }
   return ResumeKind::kNo;
+}
+
+std::chrono::milliseconds ObjectDescriptorImpl::EffectiveStallTimeout() const {
+  if (!stall_threshold_) return active_stall_timeout_;
+  return stall_threshold_->EffectiveTimeout(active_stall_timeout_);
+}
+
+ObjectDescriptorImpl::PendingStallTimer
+ObjectDescriptorImpl::PrepareStallTimerLocked(StreamIterator it,
+                                              std::chrono::milliseconds delay) {
+  if (!StallRecoveryEnabled() || cancelled_ || !it->stream ||
+      it->stream->resuming || it->stream->stall_recovery_triggered ||
+      it->stream->stall_timer_armed || it->active_ranges.empty()) {
+    return {};
+  }
+  if (max_stall_recoveries_per_stream_ > 0 &&
+      it->stream->stall_recovery_count >= max_stall_recoveries_per_stream_) {
+    return {};
+  }
+  if (stall_recovery_limiter_ &&
+      stall_recovery_limiter_->IsTotalBudgetSpent()) {
+    return {};
+  }
+  if (!it->stream->last_progress.has_value() && clock_) {
+    it->stream->last_progress = clock_->Now();
+  }
+  it->stream->stall_timer_armed = true;
+  std::uint64_t const gen = ++it->stream->stall_timer_generation;
+  return PendingStallTimer{it->stream, it->stream->stream, gen, delay};
+}
+
+google::cloud::future<void> ObjectDescriptorImpl::CancelStallTimerLocked(
+    std::shared_ptr<ReadStream> const& read_stream) {
+  if (!read_stream) return {};
+  read_stream->stall_timer_armed = false;
+  ++read_stream->stall_timer_generation;
+  return std::move(read_stream->stall_timer);
+}
+
+void ObjectDescriptorImpl::ScheduleStallTimer(PendingStallTimer pending) {
+  if (!pending.read_stream || !cq_.has_value()) return;
+  auto timer =
+      cq_->MakeRelativeTimer(pending.delay)
+          .then([w = WeakFromThis(), rs = pending.read_stream,
+                 s = pending.stream, gen = pending.generation](
+                    future<StatusOr<std::chrono::system_clock::time_point>> f) {
+            if (!f.get().ok()) {
+              if (auto self = w.lock()) {
+                self->OnStallTimerCancelled(rs, s, gen);
+              }
+              return;
+            }
+            if (auto self = w.lock()) {
+              self->OnStallTimer(rs, s, gen);
+            }
+          });
+  if (!timer.valid()) {
+    OnStallTimerCancelled(pending.read_stream, pending.stream,
+                          pending.generation);
+    return;
+  }
+  if (timer.is_ready()) return;
+
+  google::cloud::future<void> to_cancel;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    auto it = stream_manager_->Find(pending.read_stream);
+    if (cancelled_ || it == stream_manager_->End() || !it->stream ||
+        it->stream->stream != pending.stream ||
+        !it->stream->stall_timer_armed ||
+        it->stream->stall_timer_generation != pending.generation) {
+      to_cancel = std::move(timer);
+    } else {
+      to_cancel = std::move(it->stream->stall_timer);
+      it->stream->stall_timer = std::move(timer);
+    }
+  }
+  if (to_cancel.valid()) to_cancel.cancel();
+}
+
+void ObjectDescriptorImpl::OnStallTimerCancelled(
+    std::shared_ptr<ReadStream> const& read_stream,
+    std::shared_ptr<OpenStream> const& stream, std::uint64_t generation) {
+  google::cloud::future<void> stale_timer;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_) return;
+    auto it = stream_manager_->Find(read_stream);
+    if (it == stream_manager_->End() || !it->stream ||
+        it->stream->stream != stream) {
+      return;
+    }
+    if (it->stream->stall_timer_generation == generation) {
+      it->stream->stall_timer_armed = false;
+      stale_timer = std::move(it->stream->stall_timer);
+    }
+  }
+}
+
+void ObjectDescriptorImpl::OnStallTimer(
+    std::shared_ptr<ReadStream> const& read_stream,
+    std::shared_ptr<OpenStream> const& stream, std::uint64_t generation) {
+  google::cloud::future<void> fired_timer;
+  std::unique_lock<std::mutex> lk(mu_);
+  if (cancelled_) return;
+  auto it = stream_manager_->Find(read_stream);
+  if (it == stream_manager_->End() || !it->stream ||
+      it->stream->stream != stream) {
+    return;
+  }
+  if (!it->stream->stall_timer_armed ||
+      it->stream->stall_timer_generation != generation) {
+    return;
+  }
+  it->stream->stall_timer_armed = false;
+  fired_timer = std::move(it->stream->stall_timer);
+  if (it->stream->resuming || it->stream->stall_recovery_triggered ||
+      it->active_ranges.empty()) {
+    return;
+  }
+  if (max_stall_recoveries_per_stream_ > 0 &&
+      it->stream->stall_recovery_count >= max_stall_recoveries_per_stream_) {
+    return;
+  }
+
+  auto const effective_timeout = EffectiveStallTimeout();
+  auto const now = clock_->Now();
+  auto const elapsed =
+      it->stream->last_progress.has_value()
+          ? (now - *it->stream->last_progress)
+          : google::cloud::internal::SteadyClock::duration::zero();
+  if (elapsed < effective_timeout) {
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        effective_timeout - elapsed);
+    if (remaining < std::chrono::milliseconds(1)) {
+      remaining = std::chrono::milliseconds(1);
+    }
+    auto pending = PrepareStallTimerLocked(it, remaining);
+    lk.unlock();
+    ScheduleStallTimer(std::move(pending));
+    return;
+  }
+
+  if (stall_threshold_ && stall_threshold_->IsOverloaded()) {
+    auto const delay =
+        (std::max)(effective_timeout, stall_threshold_->OverloadRemaining());
+    auto retry_pending = PrepareStallTimerLocked(it, delay);
+    lk.unlock();
+    GCP_LOG(DEBUG) << "[gcs-stall-recovery] deferred due to backend overload"
+                   << " (rearm_ms=" << delay.count() << ")";
+    ScheduleStallTimer(std::move(retry_pending));
+    return;
+  }
+
+  if (stall_recovery_limiter_ &&
+      !stall_recovery_limiter_->TryAcquireHedgeToken()) {
+    bool const budget_spent = stall_recovery_limiter_->IsTotalBudgetSpent();
+    PendingStallTimer retry_pending;
+    if (!budget_spent) {
+      retry_pending = PrepareStallTimerLocked(it, effective_timeout);
+    }
+    lk.unlock();
+    GCP_LOG(DEBUG) << "[gcs-stall-recovery] skipped due to guardrails"
+                   << " (total_budget_spent="
+                   << (budget_spent ? "true" : "false") << ")";
+    ScheduleStallTimer(std::move(retry_pending));
+    return;
+  }
+
+  if (stall_recovery_limiter_) {
+    it->stream->stall_recovery_guard =
+        StallRecoverySlot(stall_recovery_limiter_);
+  }
+  it->stream->stall_recovery_triggered = true;
+  int const stream_attempt = ++it->stream->stall_recovery_count;
+  auto current_stream = it->stream->stream;
+  auto const elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+  auto const active_ranges_count = it->active_ranges.size();
+  std::string const resource =
+      RetryLogResource(read_object_spec_.bucket(), read_object_spec_.object());
+  lk.unlock();
+
+  GCP_LOG(WARNING) << "[gcs-stall-recovery] cancelling stalled BiDi stream"
+                   << " (attempt=" << stream_attempt
+                   << ", elapsed_ms=" << elapsed_ms
+                   << ", timeout_ms=" << effective_timeout.count()
+                   << ", active_ranges=" << active_ranges_count
+                   << ", resource=" << resource << ")";
+  current_stream->Cancel();
 }
 
 std::size_t ObjectDescriptorImpl::StreamSize() const {

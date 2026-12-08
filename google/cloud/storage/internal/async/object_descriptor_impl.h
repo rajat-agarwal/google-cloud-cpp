@@ -17,16 +17,21 @@
 
 #include "google/cloud/storage/async/object_descriptor_connection.h"
 #include "google/cloud/storage/async/resume_policy.h"
+#include "google/cloud/storage/internal/async/adaptive_stall_threshold.h"
 #include "google/cloud/storage/internal/async/multi_stream_manager.h"
 #include "google/cloud/storage/internal/async/object_descriptor_reader.h"
 #include "google/cloud/storage/internal/async/open_stream.h"
 #include "google/cloud/storage/internal/async/read_range.h"
+#include "google/cloud/storage/internal/hedge_limiter.h"
 #include "google/cloud/storage/options.h"
+#include "google/cloud/completion_queue.h"
 #include "google/cloud/future.h"
+#include "google/cloud/internal/clock.h"
 #include "google/cloud/status.h"
 #include "google/cloud/status_or.h"
 #include "google/cloud/version.h"
 #include "google/storage/v2/storage.pb.h"
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -35,11 +40,43 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 namespace google {
 namespace cloud {
 namespace storage_internal {
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
+
+// RAII guard for a concurrency slot acquired from `HedgeLimiter` during an
+// active mid-stream stall recovery.
+class StallRecoverySlot {
+ public:
+  StallRecoverySlot() = default;
+  explicit StallRecoverySlot(
+      std::shared_ptr<storage::internal::HedgeLimiter> limiter)
+      : limiter_(std::move(limiter)) {}
+  StallRecoverySlot(StallRecoverySlot const&) = delete;
+  StallRecoverySlot& operator=(StallRecoverySlot const&) = delete;
+  StallRecoverySlot(StallRecoverySlot&& other) noexcept
+      : limiter_(std::move(other.limiter_)) {}
+  StallRecoverySlot& operator=(StallRecoverySlot&& other) noexcept {
+    if (this != &other) {
+      Release();
+      limiter_ = std::move(other.limiter_);
+    }
+    return *this;
+  }
+  ~StallRecoverySlot() { Release(); }
+
+  void Release() {
+    if (auto l = std::move(limiter_)) l->ReleaseHedgeSlot();
+  }
+
+  explicit operator bool() const { return limiter_ != nullptr; }
+
+ private:
+  std::shared_ptr<storage::internal::HedgeLimiter> limiter_;
+};
 
 struct ReadStream : public storage_internal::StreamBase {
   ReadStream(std::shared_ptr<OpenStream> stream,
@@ -47,6 +84,11 @@ struct ReadStream : public storage_internal::StreamBase {
       : stream(std::move(stream)), resume_policy(std::move(resume_policy)) {}
 
   void Cancel() override {
+    stall_timer_armed = false;
+    ++stall_timer_generation;
+    auto timer = std::move(stall_timer);
+    auto guard = std::move(stall_recovery_guard);
+    if (timer.valid()) timer.cancel();
     if (stream) stream->Cancel();
   }
 
@@ -56,6 +98,17 @@ struct ReadStream : public storage_internal::StreamBase {
   bool write_pending = false;
   bool read_pending = false;
   bool resuming = false;
+  // Active-only mid-stream stall detection state, guarded by `mu_`.
+  std::optional<google::cloud::internal::SteadyClock::time_point> last_progress;
+  std::uint64_t stall_timer_generation = 0;
+  bool stall_timer_armed = false;
+  google::cloud::future<void> stall_timer;
+  bool stall_recovery_triggered = false;
+  bool stall_recovery_resuming = false;
+  // Lifetime stall recoveries triggered on this stream slot (carried across
+  // `OnResume()`), used to enforce `MaxStallRecoveriesPerStreamOption`.
+  int stall_recovery_count = 0;
+  StallRecoverySlot stall_recovery_guard;
   // Consecutive resume attempts for *this* stream, used only for diagnostics.
   // Guarded by the descriptor's `mu_`.
   //
@@ -71,6 +124,16 @@ class ObjectDescriptorImpl
     : public storage::ObjectDescriptorConnection,
       public std::enable_shared_from_this<ObjectDescriptorImpl> {
  public:
+  // Optional connection-scoped resources enabling active-only mid-stream stall
+  // recovery. When `cq` is unset (the default), active stall recovery is
+  // disabled with zero timer overhead.
+  struct StallRecoveryConfig {
+    std::optional<CompletionQueue> cq;
+    std::shared_ptr<storage::internal::HedgeLimiter> limiter;
+    std::shared_ptr<AdaptiveStallThreshold> threshold;
+    std::shared_ptr<google::cloud::internal::SteadyClock const> clock;
+  };
+
   ObjectDescriptorImpl(std::unique_ptr<storage::ResumePolicy> resume_policy,
                        OpenStreamFactory make_stream,
                        google::storage::v2::BidiReadObjectSpec read_object_spec,
@@ -88,8 +151,9 @@ class ObjectDescriptorImpl
    * that in fact succeeded from emitting warnings.
    *
    * Every other re-open -- a resume after a stream failure, a resume after a
-   * per-range error, and the streams `MakeSubsequentStream()` opens -- uses
-   * @p make_stream, so a genuine stall while reconnecting is still reported.
+   * per-range error, a stall-recovery resume, and the streams
+   * `MakeSubsequentStream()` opens -- uses @p make_stream, so a genuine stall
+   * while reconnecting is still reported.
    *
    * @p make_clean_resume_stream may be empty, in which case @p make_stream is
    * used for those re-opens as well.
@@ -99,7 +163,8 @@ class ObjectDescriptorImpl
                        OpenStreamFactory make_clean_resume_stream,
                        google::storage::v2::BidiReadObjectSpec read_object_spec,
                        std::shared_ptr<OpenStream> stream, Options options,
-                       std::function<bool()> transport_ok);
+                       std::function<bool()> transport_ok,
+                       StallRecoveryConfig stall_recovery = {});
 
   ~ObjectDescriptorImpl() override;
 
@@ -161,7 +226,8 @@ class ObjectDescriptorImpl
   void OnRead(
       std::shared_ptr<ReadStream> const& read_stream,
       std::shared_ptr<OpenStream> const& stream,
-      std::optional<google::storage::v2::BidiReadObjectResponse> response);
+      std::optional<google::storage::v2::BidiReadObjectResponse> response,
+      bool record_latency = true);
   void DoFinish(std::unique_lock<std::mutex> lk,
                 std::shared_ptr<ReadStream> const& read_stream,
                 std::shared_ptr<OpenStream> const& stream);
@@ -182,7 +248,38 @@ class ObjectDescriptorImpl
     // the status is an error; a stream that ends cleanly lands here too,
     // because `ResumePolicy::OnFinish()` answers `kContinue` for an OK status.
     kStreamFailure,
+    // Active mid-stream stall recovery intentionally cancelled a stalled stream
+    // with unread active ranges and is re-opening to recover those ranges.
+    kStallRecovery,
   };
+
+  struct PendingStallTimer {
+    std::shared_ptr<ReadStream> read_stream;
+    std::shared_ptr<OpenStream> stream;
+    std::uint64_t generation = 0;
+    std::chrono::milliseconds delay{0};
+  };
+
+  bool StallRecoveryEnabled() const {
+    return cq_.has_value() &&
+           active_stall_timeout_ > std::chrono::milliseconds::zero();
+  }
+  std::chrono::milliseconds EffectiveStallTimeout() const;
+  // Must be called while holding `mu_`.
+  PendingStallTimer PrepareStallTimerLocked(StreamIterator it,
+                                            std::chrono::milliseconds delay);
+  // Must be called while holding `mu_`. Caller cancels the returned future
+  // after unlocking `mu_`.
+  google::cloud::future<void> CancelStallTimerLocked(
+      std::shared_ptr<ReadStream> const& read_stream);
+  // Must be called without holding `mu_`.
+  void ScheduleStallTimer(PendingStallTimer pending);
+  void OnStallTimerCancelled(std::shared_ptr<ReadStream> const& read_stream,
+                             std::shared_ptr<OpenStream> const& stream,
+                             std::uint64_t generation);
+  void OnStallTimer(std::shared_ptr<ReadStream> const& read_stream,
+                    std::shared_ptr<OpenStream> const& stream,
+                    std::uint64_t generation);
 
   void Resume(std::shared_ptr<ReadStream> const& read_stream,
               Status const& status, google::rpc::Status const& proto_status,
@@ -252,6 +349,12 @@ class ObjectDescriptorImpl
   bool cancelled_ = false;
   bool has_initial_read_ranges_ = false;
   std::function<bool()> transport_ok_;
+  std::optional<CompletionQueue> cq_;
+  std::chrono::milliseconds active_stall_timeout_{0};
+  std::shared_ptr<storage::internal::HedgeLimiter> stall_recovery_limiter_;
+  std::shared_ptr<AdaptiveStallThreshold> stall_threshold_;
+  std::shared_ptr<google::cloud::internal::SteadyClock const> clock_;
+  int max_stall_recoveries_per_stream_ = 8;
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
