@@ -22,6 +22,7 @@
 #include "google/cloud/storage/async/options.h"
 #include "google/cloud/storage/async/resume_policy.h"
 #include "google/cloud/storage/internal/async/default_options.h"
+#include "google/cloud/storage/internal/async/dynamic_delay.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/storage/testing/canonical_errors.h"
 #include "google/cloud/storage/testing/mock_resume_policy.h"
@@ -5257,18 +5258,26 @@ class StallRecoveryTest : public ::testing::Test {
       std::unique_ptr<storage::ResumePolicy> resume_policy,
       OpenStreamFactory make_stream, std::shared_ptr<OpenStream> stream,
       ms active_stall_timeout,
-      std::chrono::seconds download_stall_timeout = std::chrono::seconds(120)) {
+      std::shared_ptr<DynamicDelay> bucket_delay = nullptr,
+      std::chrono::seconds download_stall_timeout = std::chrono::seconds(120),
+      std::int32_t download_stall_min_rate = 0) {
     Options options;
     options.set<storage::EnableMultiStreamOptimizationOption>(false);
     options.set<storage::DownloadChecksumValidationOption>(
         storage::ChecksumAlgorithm::kNone);
     options.set<storage::DownloadStallTimeoutOption>(download_stall_timeout);
+    options.set<storage::DownloadStallMinimumRateOption>(
+        download_stall_min_rate);
+    if (!bucket_delay && active_stall_timeout > ms(0)) {
+      bucket_delay = std::make_shared<DynamicDelay>(active_stall_timeout);
+    }
     google::storage::v2::BidiReadObjectSpec spec;
     spec.set_bucket("projects/_/buckets/test-bucket");
     spec.set_object("test-object");
     StallRecoveryConfig cfg;
     cfg.cq = CompletionQueue(mock_cq_);
     cfg.active_stall_timeout = active_stall_timeout;
+    cfg.bucket_delay = std::move(bucket_delay);
     cfg.clock = clock_;
     return std::make_shared<ObjectDescriptorImpl>(
         std::move(resume_policy), std::move(make_stream), OpenStreamFactory{},
@@ -5903,6 +5912,543 @@ TEST_F(StallRecoveryTest, BidiReadObjectErrorDuringStallRecoveryClearsState) {
   auto r2 = read_seq.PopFrontWithName();
   tested->Cancel();
   r2.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, FlushOnlyTtfbSamplingIsInvariantToRangeSize) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(100));
+  for (int i = 0; i < 15; ++i) bucket_delay->Increase();
+  ASSERT_EQ(bucket_delay->Value(), ms(200));
+
+  DynamicDelay expected(ms(100));
+  for (int i = 0; i < 15; ++i) expected.Increase();
+  expected.Update(ms(50));
+
+  AsyncSequencer<std::optional<Response>> read_seq;
+  MockFactory factory;
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "R")),
+      ms(100), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto reader = tested->Read({0, 40});
+  clock_->AdvanceTime(ms(50));
+  r.first.set_value(MakeDataChunk(1, 0, "0123456789", false));
+  r = read_seq.PopFrontWithName();
+  EXPECT_EQ(bucket_delay->Value(), expected.Value());
+
+  // Subsequent chunks MUST NOT update bucket_delay (range_sent_at erased).
+  for (int c = 1; c < 4; ++c) {
+    clock_->AdvanceTime(ms(150));
+    r.first.set_value(MakeDataChunk(1, c * 10, "0123456789", c == 3));
+    r = read_seq.PopFrontWithName();
+    EXPECT_EQ(bucket_delay->Value(), expected.Value());
+  }
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       PipelinedRangesDoNotInflateTtfbOrLockBackoffDecay) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(100));
+  for (int i = 0; i < 15; ++i) bucket_delay->Increase();
+  ASSERT_EQ(bucket_delay->Value(), ms(200));
+  auto const initial_delay = bucket_delay->Value();
+
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillRepeatedly([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream = std::make_shared<OpenStream>(
+        MakeSequencedStream(read_seq, "S" + std::to_string(reopen_count + 1)));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(100), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  // Trigger 3 stalls to reach disarmed level 3, then finish range 1 slowly.
+  auto rd1 = tested->Read({0, 10});
+  for (int level = 0; level < 3; ++level) {
+    clock_->AdvanceTime(TimerDelay(level));
+    FireTimer(level);
+    r.first.set_value(std::nullopt);
+    r = read_seq.PopFrontWithName();
+  }
+  ASSERT_EQ(TimerCount(), 3);
+  clock_->AdvanceTime(ms(5000));
+  r.first.set_value(MakeDataChunk(1, 0, "0123456789", true));
+  r = read_seq.PopFrontWithName();
+  auto const post_stall_delay = bucket_delay->Value();
+  ASSERT_GT(post_stall_delay, initial_delay);
+
+  // Pipeline 2 ranges simultaneously: range 2 streams 20 chunks at 25ms each
+  // (500ms total > bucket_delay), then range 3's first byte arrives 25ms later
+  // (raw ttfb = 525ms > bucket_delay, but wire gap = 25ms!).
+  // With `min(ttfb, gap)` and gap-only `slow_epoch`, range 3 MUST NOT inflate
+  // bucket_delay AND MUST decay stall_backoff_level from 3 -> 2!
+  auto rd2 = tested->Read({10, 200});
+  auto rd3 = tested->Read({210, 10});
+  for (int c = 0; c < 20; ++c) {
+    clock_->AdvanceTime(ms(25));
+    r.first.set_value(MakeDataChunk(2, 10 + c * 10, "0123456789", c == 19));
+    r = read_seq.PopFrontWithName();
+  }
+  clock_->AdvanceTime(ms(25));
+  r.first.set_value(MakeDataChunk(3, 210, "abcdefghij", true));
+  r = read_seq.PopFrontWithName();
+
+  // Delay must have decreased (not inflated by 525ms HoL queue!).
+  EXPECT_LE(bucket_delay->Value(), post_stall_delay);
+  // Range 2 decayed level 3 -> 2 (arming timer #3 for active range 3), then
+  // range 3 decayed level 2 -> 1 cleanly despite 525ms HoL wait; range 4 arms
+  // timer #4 at 2x BucketDelay!
+  auto rd4 = tested->Read({220, 10});
+  ASSERT_EQ(TimerCount(), 5);
+  EXPECT_EQ(TimerDelay(4), bucket_delay->Value() * 2);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       GeometricBackoffAndDisarmAtLevel3ThenRearmsOnCleanRange) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(1000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillRepeatedly([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream = std::make_shared<OpenStream>(
+        MakeSequencedStream(read_seq, "S" + std::to_string(reopen_count + 1)));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(1000), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto reader1 = tested->Read({0, 10});
+  for (int level = 0; level < 3; ++level) {
+    ASSERT_EQ(TimerCount(), static_cast<std::size_t>(level + 1));
+    EXPECT_EQ(TimerDelay(level), bucket_delay->Value() * (1 << level));
+    clock_->AdvanceTime(TimerDelay(level));
+    FireTimer(level);
+    r.first.set_value(std::nullopt);
+    r = read_seq.PopFrontWithName();
+  }
+  EXPECT_EQ(reopen_count, 3);
+  EXPECT_EQ(TimerCount(), 3);
+
+  // Slow completion (20s) does NOT decay level 3.
+  clock_->AdvanceTime(std::chrono::seconds(20));
+  r.first.set_value(MakeDataChunk(1, 0, "0123456789", true));
+  r = read_seq.PopFrontWithName();
+  EXPECT_EQ(TimerCount(), 3);
+
+  // Clean fast range completion (50ms) decays level 3 -> 2.
+  auto reader2 = tested->Read({10, 10});
+  EXPECT_EQ(TimerCount(), 3);
+  clock_->AdvanceTime(ms(50));
+  r.first.set_value(MakeDataChunk(2, 10, "abcdefghij", true));
+  r = read_seq.PopFrontWithName();
+
+  // Next range re-arms at level 2 (4x BucketDelay).
+  auto reader3 = tested->Read({20, 10});
+  ASSERT_EQ(TimerCount(), 4);
+  EXPECT_EQ(TimerDelay(3), bucket_delay->Value() * 4);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       MultipleRangesCompletingInOneBatchDecayAtMostOneLevel) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(1000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillRepeatedly([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream = std::make_shared<OpenStream>(
+        MakeSequencedStream(read_seq, "S" + std::to_string(reopen_count + 1)));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(1000), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  // Reach level 3 (disarmed).
+  auto rd1 = tested->Read({0, 10});
+  for (int level = 0; level < 3; ++level) {
+    clock_->AdvanceTime(TimerDelay(level));
+    FireTimer(level);
+    r.first.set_value(std::nullopt);
+    r = read_seq.PopFrontWithName();
+  }
+  clock_->AdvanceTime(std::chrono::seconds(10));
+  r.first.set_value(MakeDataChunk(1, 0, "0123456789", true));
+  r = read_seq.PopFrontWithName();
+
+  // Complete 3 small ranges in a single batched BidiReadObjectResponse.
+  auto rd2 = tested->Read({10, 5});
+  auto rd3 = tested->Read({15, 5});
+  auto rd4 = tested->Read({20, 5});
+  Response batch;
+  for (int i = 0; i < 3; ++i) {
+    auto* dr = batch.add_object_data_ranges();
+    dr->mutable_read_range()->set_read_id(2 + i);
+    dr->mutable_read_range()->set_read_offset(10 + i * 5);
+    dr->mutable_read_range()->set_read_length(5);
+    dr->mutable_checksummed_data()->set_content("12345");
+    dr->set_range_end(true);
+  }
+  clock_->AdvanceTime(ms(50));
+  r.first.set_value(std::move(batch));
+  r = read_seq.PopFrontWithName();
+
+  // Must decay by AT MOST 1 level (3 -> 2, i.e. 4x BucketDelay, NOT 3 -> 0!).
+  auto rd5 = tested->Read({25, 5});
+  ASSERT_EQ(TimerCount(), 4);
+  EXPECT_EQ(TimerDelay(3), bucket_delay->Value() * 4);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, PersistentSlowObjectZeroCancelsAfterBackoff) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(1000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillRepeatedly([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream = std::make_shared<OpenStream>(
+        MakeSequencedStream(read_seq, "S" + std::to_string(reopen_count + 1)));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(1000), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto reader1 = tested->Read({0, 10});
+  for (int level = 0; level < 2; ++level) {
+    clock_->AdvanceTime(TimerDelay(level));
+    FireTimer(level);
+    r.first.set_value(std::nullopt);
+    r = read_seq.PopFrontWithName();
+  }
+  ASSERT_EQ(reopen_count, 2);
+
+  clock_->AdvanceTime(ms(3000));
+  r.first.set_value(MakeDataChunk(1, 0, "0123456789", true));
+  r = read_seq.PopFrontWithName();
+
+  for (int i = 2; i <= 5; ++i) {
+    auto rd = tested->Read({i * 10, 10});
+    EXPECT_GT(TimerDelay(TimerCount() - 1), ms(3000));
+    clock_->AdvanceTime(ms(3000));
+    r.first.set_value(MakeDataChunk(i, i * 10, "0123456789", true));
+    r = read_seq.PopFrontWithName();
+  }
+  EXPECT_EQ(reopen_count, 2);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, SlowTrickleMultiChunkStreamSingleReopen) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(1000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream =
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S2"));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(1000), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto reader = tested->Read({0, 30});
+  clock_->AdvanceTime(TimerDelay(0));
+  FireTimer(0);
+  r.first.set_value(std::nullopt);
+  r = read_seq.PopFrontWithName();
+  ASSERT_EQ(reopen_count, 1);
+  EXPECT_GT(TimerDelay(1), ms(1500));
+
+  for (int c = 0; c < 3; ++c) {
+    clock_->AdvanceTime(ms(1500));
+    r.first.set_value(MakeDataChunk(1, c * 10, "0123456789", c == 2));
+    r = read_seq.PopFrontWithName();
+  }
+  EXPECT_EQ(reopen_count, 1);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, CleanBytesDecayRecoversSensitivityMidRange) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(1000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillRepeatedly([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream = std::make_shared<OpenStream>(
+        MakeSequencedStream(read_seq, "S" + std::to_string(reopen_count + 1)));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(1000), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto constexpr kChunkSize = std::int64_t{2} << 20;  // 2 MiB
+  auto reader = tested->Read({0, std::int64_t{128} << 20});
+  for (int i = 0; i < 3; ++i) {
+    clock_->AdvanceTime(TimerDelay(i));
+    FireTimer(i);
+    r.first.set_value(std::nullopt);
+    r = read_seq.PopFrontWithName();
+  }
+  ASSERT_EQ(TimerCount(), 3);
+
+  std::string const two_mib(static_cast<std::size_t>(kChunkSize), 'x');
+  for (int c = 0; c < 32; ++c) {
+    clock_->AdvanceTime(ms(10));
+    r.first.set_value(MakeDataChunk(1, c * kChunkSize, two_mib, false));
+    r = read_seq.PopFrontWithName();
+  }
+  ASSERT_EQ(TimerCount(), 4);
+  EXPECT_EQ(TimerDelay(3), bucket_delay->Value() * 4);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, DisarmsAtDownloadStallTimeoutCeiling) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(10000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int reopen_count = 0;
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillRepeatedly([&](Request const&) {
+    ++reopen_count;
+    OpenStreamResult res;
+    res.stream = std::make_shared<OpenStream>(
+        MakeSequencedStream(read_seq, "S" + std::to_string(reopen_count + 1)));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(10000), bucket_delay, std::chrono::seconds(30));
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto reader = tested->Read({0, 10});
+  for (int level = 0; level < 2; ++level) {
+    ASSERT_EQ(TimerCount(), static_cast<std::size_t>(level + 1));
+    EXPECT_LT(TimerDelay(level), ms(30000));
+    clock_->AdvanceTime(TimerDelay(level));
+    FireTimer(level);
+    r.first.set_value(std::nullopt);
+    r = read_seq.PopFrontWithName();
+  }
+  EXPECT_EQ(TimerCount(), 2);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, DownloadStallMinimumRateScalesDisarmCeiling) {
+  // DownloadStallTimeout=120s + DownloadStallMinimumRate=16 MiB/s ->
+  // ScaleStallTimeout(120s, 16 MiB, 2 MiB) = 15s!
+  // Active timeout=10s -> level 0 (10s < 15s) arms, level 1 (~21s >= 15s)
+  // disarms immediately instead of arming against unscaled 120s.
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(10000));
+  AsyncSequencer<std::optional<Response>> read_seq;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const&) {
+    OpenStreamResult res;
+    res.stream =
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S2"));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S1")),
+      ms(10000), bucket_delay, std::chrono::seconds(120),
+      std::int32_t{16} << 20);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+
+  auto reader = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1);
+  EXPECT_EQ(TimerDelay(0), ms(10000));
+  clock_->AdvanceTime(ms(10000));
+  FireTimer(0);
+  r.first.set_value(std::nullopt);
+  r = read_seq.PopFrontWithName();
+
+  // Level 1 (~20.9s) exceeds scaled 15s ceiling -> disarmed!
+  EXPECT_EQ(TimerCount(), 1);
+
+  tested->Cancel();
+  r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       CorrelatedStallsAcrossDescriptorsCoalesceIntoSingleDelayStep) {
+  auto shared_delay = std::make_shared<DynamicDelay>(ms(1000));
+  AsyncSequencer<std::optional<Response>> seq1, seq2, seq3;
+  MockFactory factory;
+
+  auto d1 = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(seq1, "D1")),
+      ms(1000), shared_delay);
+  auto d2 = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(seq2, "D2")),
+      ms(1000), shared_delay);
+  auto d3 = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(seq3, "D3")),
+      ms(1000), shared_delay);
+
+  d1->Start(Response{});
+  d2->Start(Response{});
+  d3->Start(Response{});
+  auto r1 = seq1.PopFrontWithName();
+  auto r2 = seq2.PopFrontWithName();
+  auto r3 = seq3.PopFrontWithName();
+
+  auto rd1 = d1->Read({0, 10});
+  auto rd2 = d2->Read({0, 10});
+  auto rd3 = d3->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 3);
+
+  // All 3 descriptors armed at 1000ms stall simultaneously.
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  auto const after_first = shared_delay->Value();
+  EXPECT_GT(after_first, ms(1000));
+  FireTimer(1);
+  FireTimer(2);
+  // Coalesced: delay stepped exactly ONCE for the simultaneous burst!
+  EXPECT_EQ(shared_delay->Value(), after_first);
+
+  d1->Cancel();
+  d2->Cancel();
+  d3->Cancel();
+  r1.first.set_value(std::nullopt);
+  r2.first.set_value(std::nullopt);
+  r3.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       OverloadSignalsIncreaseBucketDelayButUnrelatedUnavailableDoesNot) {
+  auto bucket_delay = std::make_shared<DynamicDelay>(ms(1000));
+
+  auto run_finish = [&](Status status) {
+    AsyncSequencer<std::optional<Response>> read_seq;
+    auto s = std::make_unique<MockStream>();
+    EXPECT_CALL(*s, Read).WillOnce([&] { return read_seq.PushBack("R1"); });
+    EXPECT_CALL(*s, Cancel).Times(AtMost(1));
+    EXPECT_CALL(*s, Finish).WillOnce([status = std::move(status)] {
+      return make_ready_future(status);
+    });
+    MockFactory factory;
+    auto tested = MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                                 std::make_shared<OpenStream>(std::move(s)),
+                                 ms(1000), bucket_delay);
+    tested->Start(Response{});
+    auto r = read_seq.PopFrontWithName();
+    r.first.set_value(std::nullopt);
+  };
+
+  run_finish(internal::UnavailableError("routine reset", GCP_ERROR_INFO()));
+  EXPECT_EQ(bucket_delay->Value(), ms(1000));
+
+  run_finish(internal::ResourceExhaustedError("overload", GCP_ERROR_INFO()));
+  EXPECT_GT(bucket_delay->Value(), ms(1000));
+
+  auto const before_stall = bucket_delay->Value();
+  AsyncSequencer<std::optional<Response>> read_seq;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([](Request const&) {
+    return make_ready_future(StatusOr<OpenStreamResult>(
+        internal::UnavailableError("backend down", GCP_ERROR_INFO())));
+  });
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "R1")),
+      ms(1000), bucket_delay);
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+  auto reader = tested->Read({0, 10});
+
+  auto const idx = TimerCount() - 1;
+  clock_->AdvanceTime(TimerDelay(idx));
+  FireTimer(idx);
+  auto const after_cancel = bucket_delay->Value();
+  EXPECT_GT(after_cancel, before_stall);
+
+  r.first.set_value(std::nullopt);
+  EXPECT_GT(bucket_delay->Value(), after_cancel);
+  EXPECT_THAT(reader->Read().get(),
+              VariantWith<Status>(StatusIs(StatusCode::kUnavailable)));
 }
 
 }  // namespace
