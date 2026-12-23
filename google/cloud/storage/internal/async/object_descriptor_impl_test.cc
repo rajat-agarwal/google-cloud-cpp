@@ -26,8 +26,11 @@
 #include "google/cloud/storage/testing/canonical_errors.h"
 #include "google/cloud/storage/testing/mock_resume_policy.h"
 #include "google/cloud/storage/testing/mock_storage_stub.h"
+#include "google/cloud/internal/make_status.h"
 #include "google/cloud/testing_util/async_sequencer.h"
+#include "google/cloud/testing_util/fake_clock.h"
 #include "google/cloud/testing_util/is_proto_equal.h"
+#include "google/cloud/testing_util/mock_completion_queue_impl.h"
 #include "google/cloud/testing_util/scoped_log.h"
 #include "google/cloud/testing_util/status_matchers.h"
 #include "absl/strings/match.h"
@@ -36,6 +39,7 @@
 #include <google/protobuf/util/message_differencer.h>
 #include <gmock/gmock.h>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <string>
 #include <thread>
@@ -5189,6 +5193,716 @@ TEST(ObjectDescriptorImpl, MakeSubsequentStreamDoesNotQueueAfterCancel) {
 
   tested.reset();
   read1.first.set_value(true);
+}
+
+// ============================================================================
+// Active-Only Mid-Stream Stall Recovery Tests
+// ============================================================================
+
+class StallRecoveryTest : public ::testing::Test {
+ protected:
+  using ms = std::chrono::milliseconds;
+  using TimerPromise =
+      promise<StatusOr<std::chrono::system_clock::time_point>>;
+
+  struct RecordedTimer {
+    ms delay;
+    TimerPromise prom;
+  };
+
+  void SetUp() override {
+    clock_ = std::make_shared<testing_util::FakeSteadyClock>();
+    clock_->SetTime(google::cloud::internal::SteadyClock::time_point(
+        std::chrono::seconds(1000)));
+    mock_cq_ = std::make_shared<
+        ::testing::NiceMock<testing_util::MockCompletionQueueImpl>>();
+    ON_CALL(*mock_cq_, MakeRelativeTimer)
+        .WillByDefault([this](std::chrono::nanoseconds d) {
+          std::lock_guard<std::mutex> lk(timers_mu_);
+          timers_.push_back(std::make_unique<RecordedTimer>(
+              RecordedTimer{std::chrono::duration_cast<ms>(d), TimerPromise{}}));
+          return timers_.back()->prom.get_future();
+        });
+  }
+
+  std::size_t TimerCount() const {
+    std::lock_guard<std::mutex> lk(timers_mu_);
+    return timers_.size();
+  }
+
+  ms TimerDelay(std::size_t idx) const {
+    std::lock_guard<std::mutex> lk(timers_mu_);
+    return timers_.at(idx)->delay;
+  }
+
+  void FireTimer(std::size_t idx) {
+    TimerPromise p;
+    {
+      std::lock_guard<std::mutex> lk(timers_mu_);
+      p = std::move(timers_.at(idx)->prom);
+    }
+    p.set_value(std::chrono::system_clock::now());
+  }
+
+  void CancelTimer(std::size_t idx) {
+    TimerPromise p;
+    {
+      std::lock_guard<std::mutex> lk(timers_mu_);
+      p = std::move(timers_.at(idx)->prom);
+    }
+    p.set_value(internal::CancelledError("timer cancelled", GCP_ERROR_INFO()));
+  }
+
+  std::shared_ptr<ObjectDescriptorImpl> MakeDescriptor(
+      std::unique_ptr<storage::ResumePolicy> resume_policy,
+      OpenStreamFactory make_stream, std::shared_ptr<OpenStream> stream,
+      ms active_stall_timeout,
+      std::chrono::seconds download_stall_timeout = std::chrono::seconds(120)) {
+    Options options;
+    options.set<storage::EnableMultiStreamOptimizationOption>(false);
+    options.set<storage::DownloadChecksumValidationOption>(
+        storage::ChecksumAlgorithm::kNone);
+    options.set<storage::DownloadStallTimeoutOption>(download_stall_timeout);
+    google::storage::v2::BidiReadObjectSpec spec;
+    spec.set_bucket("projects/_/buckets/test-bucket");
+    spec.set_object("test-object");
+    StallRecoveryConfig cfg;
+    cfg.cq = CompletionQueue(mock_cq_);
+    cfg.active_stall_timeout = active_stall_timeout;
+    cfg.clock = clock_;
+    return std::make_shared<ObjectDescriptorImpl>(
+        std::move(resume_policy), std::move(make_stream), OpenStreamFactory{},
+        std::move(spec), std::move(stream), std::move(options),
+        [] { return true; }, std::move(cfg));
+  }
+
+  static std::unique_ptr<MockStream> MakeSequencedStream(
+      AsyncSequencer<std::optional<Response>>& read_seq, std::string tag) {
+    auto s = std::make_unique<MockStream>();
+    EXPECT_CALL(*s, Write)
+        .WillRepeatedly([](Request const&, grpc::WriteOptions) {
+          return make_ready_future(true);
+        });
+    EXPECT_CALL(*s, Read)
+        .WillRepeatedly([&read_seq, tag = std::move(tag)] {
+          return read_seq.PushBack(tag);
+        });
+    EXPECT_CALL(*s, Cancel).Times(AtMost(1));
+    EXPECT_CALL(*s, Finish).WillRepeatedly([] {
+      return make_ready_future(
+          internal::CancelledError("stall", GCP_ERROR_INFO()));
+    });
+    return s;
+  }
+
+  static Response MakeDataChunk(std::int64_t read_id, std::int64_t offset,
+                                std::string data, bool range_end) {
+    Response r;
+    auto* dr = r.add_object_data_ranges();
+    dr->mutable_read_range()->set_read_id(read_id);
+    dr->mutable_read_range()->set_read_offset(offset);
+    dr->mutable_read_range()->set_read_length(
+        static_cast<std::int64_t>(data.size()));
+    dr->mutable_checksummed_data()->set_content(std::move(data));
+    dr->set_range_end(range_end);
+    return r;
+  }
+
+  std::shared_ptr<testing_util::FakeSteadyClock> clock_;
+  std::shared_ptr<testing_util::MockCompletionQueueImpl> mock_cq_;
+  mutable std::mutex timers_mu_;
+  std::vector<std::unique_ptr<RecordedTimer>> timers_;
+};
+
+TEST_F(StallRecoveryTest, ActiveStreamStallsAndResumesUnreadSuffix) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  std::atomic<int> stream1_cancels{0};
+
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Write).WillOnce([](Request const&, grpc::WriteOptions) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream1, Read)
+      .WillOnce([&] { return read_seq.PushBack("S1.Read1"); })
+      .WillOnce([&] { return read_seq.PushBack("S1.Read2"); });
+  EXPECT_CALL(*stream1, Cancel).WillOnce([&] { ++stream1_cancels; });
+  EXPECT_CALL(*stream1, Finish).WillOnce([] {
+    return make_ready_future(
+        internal::CancelledError("stall cancel", GCP_ERROR_INFO()));
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    // Unread suffix only: first 5 bytes ("hello") were already delivered.
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_id(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_offset(), 5);
+    EXPECT_EQ(req.read_ranges(0).read_length(), 6);
+    OpenStreamResult res;
+    res.stream =
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S2.Read"));
+    res.first_response = MakeDataChunk(1, 5, " world", true);
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream1)), ms(1000));
+  tested->Start(Response{});
+  auto s1_r1 = read_seq.PopFrontWithName();
+  EXPECT_EQ(TimerCount(), 0);
+
+  auto reader = tested->Read({0, 11});
+  ASSERT_EQ(TimerCount(), 1);
+  EXPECT_EQ(TimerDelay(0), ms(1000));
+
+  // Deliver partial first chunk ("hello") at t + 200ms.
+  clock_->AdvanceTime(ms(200));
+  s1_r1.first.set_value(MakeDataChunk(1, 0, "hello", false));
+  auto s1_r2 = read_seq.PopFrontWithName();
+
+  auto chunk1 = reader->Read().get();
+  ASSERT_TRUE(absl::holds_alternative<storage::ReadPayload>(chunk1));
+  EXPECT_EQ(absl::get<storage::ReadPayload>(chunk1).contents().front(),
+            "hello");
+
+  // Timer 0 fires at t + 1000ms (800ms since last progress) -> rearms for 200ms.
+  clock_->AdvanceTime(ms(800));
+  FireTimer(0);
+  EXPECT_EQ(stream1_cancels.load(), 0);
+  ASSERT_EQ(TimerCount(), 2);
+  EXPECT_EQ(TimerDelay(1), ms(200));
+
+  // Advance another 200ms with no progress -> triggers stall cancel.
+  clock_->AdvanceTime(ms(200));
+  FireTimer(1);
+  EXPECT_EQ(stream1_cancels.load(), 1);
+
+  s1_r2.first.set_value(std::nullopt);
+  auto chunk2 = reader->Read().get();
+  ASSERT_TRUE(absl::holds_alternative<storage::ReadPayload>(chunk2));
+  EXPECT_EQ(absl::get<storage::ReadPayload>(chunk2).contents().front(),
+            " world");
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(IsOk()));
+
+  auto s2_r1 = read_seq.PopFrontWithName();
+  tested->Cancel();
+  s2_r1.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, IdleStreamNeverArmsStallTimer) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  MockFactory factory;
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "R1")),
+      ms(1000));
+  tested->Start(Response{});
+  auto r1 = read_seq.PopFrontWithName();
+
+  clock_->AdvanceTime(std::chrono::seconds(10));
+  EXPECT_EQ(TimerCount(), 0);
+
+  tested->Cancel();
+  r1.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, ProgressRearmsForRemainingDeltaWithoutFalseCancel) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  std::atomic<int> cancels{0};
+  auto stream = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream, Write).WillOnce([](Request const&, grpc::WriteOptions) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream, Read).WillRepeatedly([&] {
+    return read_seq.PushBack("R");
+  });
+  EXPECT_CALL(*stream, Cancel).WillRepeatedly([&] { ++cancels; });
+  EXPECT_CALL(*stream, Finish).WillRepeatedly([] {
+    return make_ready_future(Status{});
+  });
+
+  MockFactory factory;
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream)), ms(1000));
+  tested->Start(Response{});
+  auto r1 = read_seq.PopFrontWithName();
+
+  auto reader = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1);
+
+  clock_->AdvanceTime(ms(600));
+  r1.first.set_value(MakeDataChunk(1, 0, "12345", false));
+  auto r2 = read_seq.PopFrontWithName();
+
+  clock_->AdvanceTime(ms(400));
+  FireTimer(0);
+  EXPECT_EQ(cancels.load(), 0);
+  ASSERT_EQ(TimerCount(), 2);
+  EXPECT_EQ(TimerDelay(1), ms(600));
+
+  clock_->AdvanceTime(ms(300));
+  r2.first.set_value(MakeDataChunk(1, 5, "67890", true));
+  auto r3 = read_seq.PopFrontWithName();
+  EXPECT_EQ(cancels.load(), 0);
+
+  tested->Cancel();
+  r3.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, StopOnConsecutiveErrorsDoesNotDuplicateFailedStallResume) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([](Request const&) {
+    return make_ready_future(StatusOr<OpenStreamResult>(TransientError()));
+  });
+
+  auto tested = MakeDescriptor(
+      storage::StopOnConsecutiveErrorsResumePolicy()(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "R1")),
+      ms(1000));
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+  auto reader = tested->Read({0, 10});
+
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  r.first.set_value(std::nullopt);
+
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(TransientError()));
+}
+
+TEST_F(StallRecoveryTest, CancelOnLiveDescriptorWithSyncReadDoesNotDeadlock) {
+  promise<std::optional<Response>> read_p;
+  auto stream = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream, Write).WillOnce([](Request const&, grpc::WriteOptions) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream, Read).WillOnce([&] { return read_p.get_future(); });
+  EXPECT_CALL(*stream, Cancel).WillOnce([&] { read_p.set_value(std::nullopt); });
+  EXPECT_CALL(*stream, Finish).WillRepeatedly([] {
+    return make_ready_future(
+        internal::CancelledError("cancelled", GCP_ERROR_INFO()));
+  });
+
+  MockFactory factory;
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream)), ms(1000));
+  tested->Start(Response{});
+  auto reader = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1);
+
+  tested->Cancel();
+  EXPECT_FALSE(tested->IsOpen());
+}
+
+TEST_F(StallRecoveryTest, NonOkTimerCompletionClearsArmedState) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  MockFactory factory;
+  auto tested = MakeDescriptor(
+      NoResume(), factory.AsStdFunction(),
+      std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "R")),
+      ms(1000));
+  tested->Start(Response{});
+  auto r1 = read_seq.PopFrontWithName();
+
+  auto reader1 = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1);
+
+  CancelTimer(0);
+  clock_->AdvanceTime(ms(50));
+  r1.first.set_value(MakeDataChunk(1, 0, "12345", false));
+  auto r2 = read_seq.PopFrontWithName();
+  EXPECT_EQ(TimerCount(), 2);
+
+  tested->Cancel();
+  r2.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, PermanentErrorDuringStallRecoveryDoesNotLoop) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  auto stream = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream, Write).WillOnce([](Request const&, grpc::WriteOptions) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream, Read).WillOnce([&] { return read_seq.PushBack("R1"); });
+  EXPECT_CALL(*stream, Cancel).Times(1);
+  EXPECT_CALL(*stream, Finish).WillOnce([] {
+    return make_ready_future(PermanentError());
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).Times(0);
+
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream)), ms(1000));
+  tested->Start(Response{});
+  auto r = read_seq.PopFrontWithName();
+  auto reader = tested->Read({0, 10});
+
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  r.first.set_value(std::nullopt);
+
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(PermanentError()));
+}
+
+TEST_F(StallRecoveryTest, ConcurrentCancelDuringInFlightTimerAndRecovery) {
+  for (int iter = 0; iter < 16; ++iter) {
+    {
+      std::lock_guard<std::mutex> lk(timers_mu_);
+      timers_.clear();
+    }
+    AsyncSequencer<std::optional<Response>> read_seq;
+    MockFactory factory;
+    EXPECT_CALL(factory, Call).WillRepeatedly([](Request const&) {
+      return make_ready_future(StatusOr<OpenStreamResult>(
+          internal::CancelledError("cancelled", GCP_ERROR_INFO())));
+    });
+
+    auto tested = MakeDescriptor(
+        NoResume(), factory.AsStdFunction(),
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "R")),
+        ms(1000));
+    tested->Start(Response{});
+    auto r = read_seq.PopFrontWithName();
+    auto reader = tested->Read({0, 10});
+
+    clock_->AdvanceTime(ms(1000));
+    std::thread t_fire([this] { FireTimer(0); });
+    std::thread t_cancel([&tested] { tested->Cancel(); });
+    t_fire.join();
+    t_cancel.join();
+    r.first.set_value(std::nullopt);
+    tested.reset();
+  }
+}
+
+TEST_F(StallRecoveryTest,
+       SlowConsumerInlineContinuationDoesNotTriggerFalseStall) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  std::atomic<int> cancels{0};
+  auto stream = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream, Write).WillOnce([](Request const&, grpc::WriteOptions) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream, Read).WillRepeatedly([&] {
+    return read_seq.PushBack("R");
+  });
+  EXPECT_CALL(*stream, Cancel).WillRepeatedly([&] { ++cancels; });
+  EXPECT_CALL(*stream, Finish).WillRepeatedly([] {
+    return make_ready_future(Status{});
+  });
+
+  MockFactory factory;
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream)), ms(1000));
+  tested->Start(Response{});
+  auto r1 = read_seq.PopFrontWithName();
+  auto reader = tested->Read({0, 10});
+  ASSERT_EQ(TimerCount(), 1);
+
+  // Attach an inline continuation that simulates a slow consumer taking 2000ms
+  // (> 1000ms stall timeout) while read_pending == false, firing timer 0 during
+  // consumer work!
+  bool continuation_ran = false;
+  auto f = reader->Read().then([&](auto fut) {
+    continuation_ran = true;
+    (void)fut.get();
+    clock_->AdvanceTime(ms(2000));
+    FireTimer(0);
+    EXPECT_EQ(cancels.load(), 0);
+  });
+
+  clock_->AdvanceTime(ms(50));
+  r1.first.set_value(MakeDataChunk(1, 0, "12345", false));
+  f.get();
+  EXPECT_TRUE(continuation_ran);
+  EXPECT_EQ(cancels.load(), 0);
+  // Timer was re-armed for full timeout instead of cancelling.
+  ASSERT_EQ(TimerCount(), 2);
+  EXPECT_EQ(TimerDelay(1), ms(1000));
+
+  // Verify the re-armed timer after delivery does not falsely fire either
+  // because last_progress was refreshed right before DoRead().
+  auto r2 = read_seq.PopFrontWithName();
+  clock_->AdvanceTime(ms(500));
+  FireTimer(1);
+  EXPECT_EQ(cancels.load(), 0);
+
+  tested->Cancel();
+  r2.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       ReadDuringStallRecoveryWindowDoesNotWriteToCancelledStream) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int write_count = 0;
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Write)
+      .WillOnce([&](Request const&, grpc::WriteOptions) {
+        ++write_count;
+        return make_ready_future(true);
+      });
+  EXPECT_CALL(*stream1, Read).WillOnce([&] { return read_seq.PushBack("S1"); });
+  EXPECT_CALL(*stream1, Cancel).Times(1);
+  EXPECT_CALL(*stream1, Finish).WillOnce([] {
+    return make_ready_future(
+        internal::CancelledError("stall cancel", GCP_ERROR_INFO()));
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    // Both range 1 and range 2 (submitted during stall cancel window) are
+    // resumed cleanly on stream 2 without issuing a doomed Write() on stream 1.
+    EXPECT_EQ(req.read_ranges_size(), 2);
+    OpenStreamResult res;
+    res.stream =
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S2"));
+    res.first_response = Response{};
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream1)), ms(1000));
+  tested->Start(Response{});
+  auto r1 = read_seq.PopFrontWithName();
+  auto rd1 = tested->Read({0, 10});
+
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  // New Read() arrives after stall_recovery_triggered=true, before Finish/Resume.
+  auto rd2 = tested->Read({10, 10});
+  EXPECT_EQ(write_count, 1);
+
+  r1.first.set_value(std::nullopt);
+  auto r2 = read_seq.PopFrontWithName();
+  tested->Cancel();
+  r2.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, PreWarmedRangeStallsAndResumesUnreadSuffix) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Read)
+      .WillOnce([&] { return read_seq.PushBack("S1.R1"); })
+      .WillOnce([&] { return read_seq.PushBack("S1.R2"); });
+  EXPECT_CALL(*stream1, Cancel).Times(1);
+  EXPECT_CALL(*stream1, Finish).WillOnce([] {
+    return make_ready_future(
+        internal::CancelledError("stall cancel", GCP_ERROR_INFO()));
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    // Pre-warmed range [0, 11) already received 5 bytes ("hello"); resume asks
+    // for unread suffix [5, 6).
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_id(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_offset(), 5);
+    EXPECT_EQ(req.read_ranges(0).read_length(), 6);
+    OpenStreamResult res;
+    res.stream =
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S2"));
+    res.first_response = MakeDataChunk(1, 5, " world", true);
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  Options options;
+  options.set<storage::EnableMultiStreamOptimizationOption>(false);
+  options.set<storage::DownloadChecksumValidationOption>(
+      storage::ChecksumAlgorithm::kNone);
+  options.set<ReadRangesOption>(std::vector<ReadRangeConfig>{{0, 11}});
+  google::storage::v2::BidiReadObjectSpec spec;
+  spec.set_bucket("projects/_/buckets/test-bucket");
+  spec.set_object("test-object");
+  StallRecoveryConfig cfg;
+  cfg.cq = CompletionQueue(mock_cq_);
+  cfg.active_stall_timeout = ms(1000);
+  cfg.clock = clock_;
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{}, std::move(spec),
+      std::make_shared<OpenStream>(std::move(stream1)), std::move(options),
+      [] { return true; }, std::move(cfg));
+
+  tested->Start(Response{});
+  ASSERT_EQ(TimerCount(), 1);
+  auto r1 = read_seq.PopFrontWithName();
+
+  // Deliver first 5 bytes to unclaimed pre-warmed range, then stall.
+  clock_->AdvanceTime(ms(100));
+  r1.first.set_value(MakeDataChunk(1, 0, "hello", false));
+  auto r2 = read_seq.PopFrontWithName();
+
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  r2.first.set_value(std::nullopt);
+  auto r3 = read_seq.PopFrontWithName();
+
+  // Claim pre-warmed range after stall recovery; buffered chunks coalesce cleanly.
+  auto reader = tested->Read({0, 11});
+  auto c1 = reader->Read().get();
+  ASSERT_TRUE(absl::holds_alternative<storage::ReadPayload>(c1));
+  std::string combined;
+  for (auto sv : absl::get<storage::ReadPayload>(c1).contents()) {
+    combined.append(sv.data(), sv.size());
+  }
+  EXPECT_EQ(combined, "hello world");
+  EXPECT_THAT(reader->Read().get(), VariantWith<Status>(IsOk()));
+
+  tested->Cancel();
+  r3.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest,
+       MultiStreamRoutesAwayFromStallingStreamWhileSiblingHealthy) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  int stream2_writes = 0;
+
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Write).WillOnce([](Request const&, grpc::WriteOptions) {
+    return make_ready_future(true);
+  });
+  EXPECT_CALL(*stream1, Read).WillOnce([&] { return read_seq.PushBack("S1"); });
+  EXPECT_CALL(*stream1, Cancel).Times(1);
+  EXPECT_CALL(*stream1, Finish).WillOnce([] {
+    return make_ready_future(
+        internal::CancelledError("stall cancel", GCP_ERROR_INFO()));
+  });
+
+  MockFactory factory;
+  // 1st call: proactive background stream (consumed by MakeSubsequentStream).
+  // 2nd call: next proactive background stream (remains pending).
+  // 3rd call: stall-recovery reopen of stream 1.
+  promise<StatusOr<OpenStreamResult>> bg_pending;
+  EXPECT_CALL(factory, Call)
+      .WillOnce([&](Request const&) {
+        auto s2 = std::make_unique<MockStream>();
+        EXPECT_CALL(*s2, Write)
+            .WillRepeatedly([&](Request const&, grpc::WriteOptions) {
+              ++stream2_writes;
+              return make_ready_future(true);
+            });
+        EXPECT_CALL(*s2, Read).WillRepeatedly([&] {
+          return read_seq.PushBack("S2");
+        });
+        EXPECT_CALL(*s2, Cancel).Times(AtMost(1));
+        EXPECT_CALL(*s2, Finish).WillRepeatedly([] {
+          return make_ready_future(Status{});
+        });
+        OpenStreamResult res;
+        res.stream = std::make_shared<OpenStream>(std::move(s2));
+        res.first_response = Response{};
+        return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+      })
+      .WillOnce([&](Request const&) { return bg_pending.get_future(); })
+      .WillOnce([&](Request const&) {
+        OpenStreamResult res;
+        res.stream = std::make_shared<OpenStream>(
+            MakeSequencedStream(read_seq, "S1.Resumed"));
+        res.first_response = MakeDataChunk(1, 0, "0123456789", true);
+        return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+      });
+
+  Options options;
+  options.set<storage::EnableMultiStreamOptimizationOption>(true);
+  options.set<storage::DownloadChecksumValidationOption>(
+      storage::ChecksumAlgorithm::kNone);
+  google::storage::v2::BidiReadObjectSpec spec;
+  spec.set_bucket("projects/_/buckets/test-bucket");
+  spec.set_object("test-object");
+  StallRecoveryConfig cfg;
+  cfg.cq = CompletionQueue(mock_cq_);
+  cfg.active_stall_timeout = ms(1000);
+  cfg.clock = clock_;
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      NoResume(), factory.AsStdFunction(), OpenStreamFactory{}, std::move(spec),
+      std::make_shared<OpenStream>(std::move(stream1)), std::move(options),
+      [] { return true; }, std::move(cfg));
+
+  tested->Start(Response{});
+  auto s1_r = read_seq.PopFrontWithName();
+  auto rd1 = tested->Read({0, 10});
+
+  // Open sibling stream 2 via MakeSubsequentStream().
+  tested->MakeSubsequentStream();
+  auto s2_r = read_seq.PopFrontWithName();
+  EXPECT_EQ(tested->StreamSize(), 2);
+
+  // Stall stream 1; new Read() must route cleanly to healthy sibling stream 2!
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  auto rd2 = tested->Read({10, 10});
+  EXPECT_EQ(stream2_writes, 1);
+
+  // Complete stream 1 EOF -> stall recovery delivers range 1 without disturbing
+  // stream 2.
+  s1_r.first.set_value(std::nullopt);
+  auto s1_resumed_r = read_seq.PopFrontWithName();
+  auto data1 = rd1->Read().get();
+  ASSERT_TRUE(absl::holds_alternative<storage::ReadPayload>(data1));
+  EXPECT_EQ(absl::get<storage::ReadPayload>(data1).contents().front(),
+            "0123456789");
+
+  tested->Cancel();
+  s2_r.first.set_value(std::nullopt);
+  s1_resumed_r.first.set_value(std::nullopt);
+}
+
+TEST_F(StallRecoveryTest, BidiReadObjectErrorDuringStallRecoveryClearsState) {
+  AsyncSequencer<std::optional<Response>> read_seq;
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Write)
+      .WillRepeatedly([](Request const&, grpc::WriteOptions) {
+        return make_ready_future(true);
+      });
+  EXPECT_CALL(*stream1, Read).WillOnce([&] { return read_seq.PushBack("S1"); });
+  EXPECT_CALL(*stream1, Cancel).Times(1);
+  // Per-range BidiReadObjectError for range 1 races with stall cancellation.
+  EXPECT_CALL(*stream1, Finish).WillOnce([] {
+    return make_ready_future(PartialFailure(1));
+  });
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    // Only range 2 survives; range 1 failed with INVALID_ARGUMENT.
+    EXPECT_EQ(req.read_ranges_size(), 1);
+    EXPECT_EQ(req.read_ranges(0).read_id(), 2);
+    OpenStreamResult res;
+    res.stream =
+        std::make_shared<OpenStream>(MakeSequencedStream(read_seq, "S2"));
+    res.first_response = MakeDataChunk(2, 10, "abcdefghij", true);
+    return make_ready_future(StatusOr<OpenStreamResult>(std::move(res)));
+  });
+
+  auto tested =
+      MakeDescriptor(NoResume(), factory.AsStdFunction(),
+                     std::make_shared<OpenStream>(std::move(stream1)), ms(1000));
+  tested->Start(Response{});
+  auto r1 = read_seq.PopFrontWithName();
+  auto rd1 = tested->Read({0, 10});
+  auto rd2 = tested->Read({10, 10});
+
+  clock_->AdvanceTime(ms(1000));
+  FireTimer(0);
+  r1.first.set_value(std::nullopt);
+
+  EXPECT_THAT(rd1->Read().get(),
+              VariantWith<Status>(StatusIs(StatusCode::kInvalidArgument)));
+  auto data2 = rd2->Read().get();
+  ASSERT_TRUE(absl::holds_alternative<storage::ReadPayload>(data2));
+  EXPECT_EQ(absl::get<storage::ReadPayload>(data2).contents().front(),
+            "abcdefghij");
+  EXPECT_THAT(rd2->Read().get(), VariantWith<Status>(IsOk()));
+
+  auto r2 = read_seq.PopFrontWithName();
+  tested->Cancel();
+  r2.first.set_value(std::nullopt);
 }
 
 }  // namespace

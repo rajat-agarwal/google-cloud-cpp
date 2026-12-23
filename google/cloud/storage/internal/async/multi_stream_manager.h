@@ -131,6 +131,11 @@ class MultiStreamManager {
     }
   }
 
+  template <typename Fn>
+  void ForEach(Fn&& fn) {
+    for (auto& s : streams_) fn(s);
+  }
+
   void RemoveStreamAndNotifyRanges(StreamIterator it, Status const& status) {
     auto ranges = std::move(it->active_ranges);
     streams_.erase(it);
