@@ -22,11 +22,14 @@
 #include "google/cloud/storage/internal/async/open_stream.h"
 #include "google/cloud/storage/internal/async/read_range.h"
 #include "google/cloud/storage/options.h"
+#include "google/cloud/completion_queue.h"
 #include "google/cloud/future.h"
+#include "google/cloud/internal/clock.h"
 #include "google/cloud/status.h"
 #include "google/cloud/status_or.h"
 #include "google/cloud/version.h"
 #include "google/storage/v2/storage.pb.h"
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -35,6 +38,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 namespace google {
 namespace cloud {
@@ -56,6 +60,13 @@ struct ReadStream : public storage_internal::StreamBase {
   bool write_pending = false;
   bool read_pending = false;
   bool resuming = false;
+  // Active-only mid-stream stall detection state, guarded by `mu_`.
+  std::optional<google::cloud::internal::SteadyClock::time_point> last_progress;
+  std::uint64_t stall_timer_generation = 0;
+  bool stall_timer_armed = false;
+  google::cloud::future<void> stall_timer;
+  bool stall_recovery_triggered = false;
+  bool stall_recovery_resuming = false;
   // Consecutive resume attempts for *this* stream, used only for diagnostics.
   // Guarded by the descriptor's `mu_`.
   //
@@ -65,6 +76,15 @@ struct ReadStream : public storage_internal::StreamBase {
   // failure has been retried, not how many times the download has ever hiccuped
   // since it started.
   int resume_count = 0;
+};
+
+// Optional resources enabling active-only mid-stream stall recovery.
+// When `cq` is unset or `active_stall_timeout <= 0ms`, active stall recovery
+// is disabled with zero timer or clock overhead.
+struct StallRecoveryConfig {
+  std::optional<CompletionQueue> cq;
+  std::chrono::milliseconds active_stall_timeout{0};
+  std::shared_ptr<google::cloud::internal::SteadyClock const> clock;
 };
 
 class ObjectDescriptorImpl
@@ -99,7 +119,8 @@ class ObjectDescriptorImpl
                        OpenStreamFactory make_clean_resume_stream,
                        google::storage::v2::BidiReadObjectSpec read_object_spec,
                        std::shared_ptr<OpenStream> stream, Options options,
-                       std::function<bool()> transport_ok);
+                       std::function<bool()> transport_ok,
+                       StallRecoveryConfig stall_recovery = {});
 
   ~ObjectDescriptorImpl() override;
 
@@ -182,7 +203,38 @@ class ObjectDescriptorImpl
     // the status is an error; a stream that ends cleanly lands here too,
     // because `ResumePolicy::OnFinish()` answers `kContinue` for an OK status.
     kStreamFailure,
+    // Active mid-stream stall recovery intentionally cancelled a stalled stream
+    // with unread active ranges and is re-opening to recover those ranges.
+    kStallRecovery,
   };
+
+  struct PendingStallTimer {
+    std::shared_ptr<ReadStream> read_stream;
+    std::shared_ptr<OpenStream> stream;
+    std::uint64_t generation = 0;
+    std::chrono::milliseconds delay{0};
+  };
+
+  bool StallRecoveryEnabled() const {
+    return cq_.has_value() &&
+           active_stall_timeout_ > std::chrono::milliseconds::zero();
+  }
+  // Must be called while holding `mu_`.
+  PendingStallTimer PrepareStallTimerLocked(StreamIterator it,
+                                            std::chrono::milliseconds delay);
+  PendingStallTimer PrepareStallTimerLocked(StreamIterator it);
+  // Must be called while holding `mu_`. Caller cancels the returned future
+  // after unlocking `mu_`.
+  google::cloud::future<void> CancelStallTimerLocked(
+      std::shared_ptr<ReadStream> const& read_stream);
+  // Must be called without holding `mu_`.
+  void ScheduleStallTimer(PendingStallTimer pending);
+  void OnStallTimerCancelled(std::shared_ptr<ReadStream> const& read_stream,
+                             std::shared_ptr<OpenStream> const& stream,
+                             std::uint64_t generation);
+  void OnStallTimer(std::shared_ptr<ReadStream> const& read_stream,
+                    std::shared_ptr<OpenStream> const& stream,
+                    std::uint64_t generation);
 
   void Resume(std::shared_ptr<ReadStream> const& read_stream,
               Status const& status, google::rpc::Status const& proto_status,
@@ -252,6 +304,9 @@ class ObjectDescriptorImpl
   bool cancelled_ = false;
   bool has_initial_read_ranges_ = false;
   std::function<bool()> transport_ok_;
+  std::optional<CompletionQueue> cq_;
+  std::chrono::milliseconds active_stall_timeout_{0};
+  std::shared_ptr<google::cloud::internal::SteadyClock const> clock_;
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
