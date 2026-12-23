@@ -27,6 +27,7 @@
 #include "google/cloud/async_streaming_read_write_rpc.h"
 #include "google/cloud/completion_queue.h"
 #include "google/cloud/future.h"
+#include "google/cloud/internal/clock.h"
 #include "google/cloud/internal/invocation_id_generator.h"
 #include "google/cloud/version.h"
 #include "absl/strings/cord.h"
@@ -41,6 +42,7 @@ namespace google {
 namespace cloud {
 namespace storage_internal {
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
+class BucketDelayManager;
 class GrpcChannelRefresh;
 class StorageStub;
 
@@ -48,10 +50,11 @@ class AsyncConnectionImpl
     : public storage::AsyncConnection,
       public std::enable_shared_from_this<AsyncConnectionImpl> {
  public:
-  explicit AsyncConnectionImpl(CompletionQueue cq,
-                               std::shared_ptr<GrpcChannelRefresh> refresh,
-                               std::shared_ptr<StorageStub> stub,
-                               Options options);
+  explicit AsyncConnectionImpl(
+      CompletionQueue cq, std::shared_ptr<GrpcChannelRefresh> refresh,
+      std::shared_ptr<StorageStub> stub, Options options,
+      std::shared_ptr<google::cloud::internal::SteadyClock const> clock =
+          nullptr);
   ~AsyncConnectionImpl() override = default;
 
   Options options() const override { return options_; }
@@ -148,6 +151,8 @@ class AsyncConnectionImpl
   std::shared_ptr<GrpcChannelRefresh> refresh_;
   std::shared_ptr<StorageStub> stub_;
   Options options_;
+  std::shared_ptr<BucketDelayManager> stall_delay_manager_;
+  std::shared_ptr<google::cloud::internal::SteadyClock const> clock_;
   google::cloud::internal::InvocationIdGenerator invocation_id_generator_;
 };
 
