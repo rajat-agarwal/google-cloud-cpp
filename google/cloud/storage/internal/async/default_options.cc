@@ -79,6 +79,8 @@ Options DefaultOptionsAsync(Options opts) {
           .set<storage::EnableCrc32cValidationOption>(true)
           .set<storage::MaximumRangeSizeOption>(128 * 1024 * 1024L)
           .set<storage::EnableMultiStreamOptimizationOption>(true)
+          .set<storage_experimental::ActiveReadStallTimeoutOption>(
+              storage_experimental::ActiveReadStallTimeoutConfig{})
           .set<storage_experimental::OTelSpanEnrichmentOption>(true));
   return Adjust(DefaultOptionsGrpc(std::move(opts)));
 }

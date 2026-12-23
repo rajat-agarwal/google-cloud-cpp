@@ -22,6 +22,7 @@
 #include "google/cloud/storage/async/retry_policy.h"
 #include "google/cloud/storage/internal/async/checksum_helpers.h"
 #include "google/cloud/storage/internal/async/default_options.h"
+#include "google/cloud/storage/internal/async/dynamic_delay.h"
 #include "google/cloud/storage/internal/async/handle_redirect_error.h"
 #include "google/cloud/storage/internal/async/insert_object.h"
 #include "google/cloud/storage/internal/async/object_descriptor_impl.h"
@@ -235,11 +236,40 @@ OpenStreamFactory MakeOpenStreamFactory(
 
 AsyncConnectionImpl::AsyncConnectionImpl(
     CompletionQueue cq, std::shared_ptr<GrpcChannelRefresh> refresh,
-    std::shared_ptr<StorageStub> stub, Options options)
+    std::shared_ptr<StorageStub> stub, Options options,
+    std::shared_ptr<google::cloud::internal::SteadyClock const> clock)
     : cq_(std::move(cq)),
       refresh_(std::move(refresh)),
       stub_(std::move(stub)),
-      options_(std::move(options)) {}
+      options_(std::move(options)),
+      clock_(std::move(clock)) {
+  if (options_.has<storage_experimental::ActiveReadStallTimeoutOption>()) {
+    auto const& cfg =
+        options_.get<storage_experimental::ActiveReadStallTimeoutOption>();
+    if (cfg.min_timeout > std::chrono::milliseconds::zero()) {
+      auto max_delay = DynamicDelay::kDefaultMaxDelay;
+      auto const duration =
+          options_.has<storage::DownloadStallTimeoutOption>()
+              ? options_.get<storage::DownloadStallTimeoutOption>()
+              : std::chrono::seconds(0);
+      auto const raw_min_rate =
+          options_.has<storage::DownloadStallMinimumRateOption>()
+              ? options_.get<storage::DownloadStallMinimumRateOption>()
+              : 0;
+      auto const min_rate = raw_min_rate > 0
+                                ? static_cast<std::size_t>(raw_min_rate)
+                                : std::size_t{0};
+      auto const scaled_ceiling = ScaleStallTimeout(
+          duration, min_rate,
+          google::storage::v2::ServiceConstants::MAX_READ_CHUNK_BYTES);
+      if (scaled_ceiling > std::chrono::milliseconds::zero()) {
+        max_delay = (std::max)(cfg.min_timeout, scaled_ceiling);
+      }
+      stall_delay_manager_ = std::make_shared<BucketDelayManager>(
+          cfg.min_timeout, max_delay, cfg.target_percentile);
+    }
+  }
+}
 
 future<StatusOr<google::storage::v2::Bucket>> AsyncConnectionImpl::GetBucket(
     GetBucketParams p) {
@@ -339,15 +369,31 @@ AsyncConnectionImpl::Open(OpenParams p) {
   // Used only when the descriptor re-opens a stream that ended cleanly: see
   // `MakeOpenStreamFactory()` and `ObjectDescriptorImpl`.
   auto clean_resume_factory = MakeOpenStreamFactory(
-      stub_, cq_, std::move(retry), std::move(backoff), std::move(current),
-      function_name, OpenLogging::kDisabled);
+      stub_, cq_, std::move(retry), std::move(backoff), current, function_name,
+      OpenLogging::kDisabled);
 
   auto pending = factory(std::move(initial_request));
+  StallRecoveryConfig stall_config;
+  if (stall_delay_manager_) {
+    auto const per_call_min =
+        current->has<storage_experimental::ActiveReadStallTimeoutOption>()
+            ? current->get<storage_experimental::ActiveReadStallTimeoutOption>()
+                  .min_timeout
+            : std::chrono::milliseconds(0);
+    if (per_call_min > std::chrono::milliseconds::zero()) {
+      stall_config.cq = cq_;
+      stall_config.active_stall_timeout = per_call_min;
+      stall_config.bucket_delay =
+          stall_delay_manager_->GetDelay(p.read_spec.bucket());
+      stall_config.clock = clock_;
+    }
+  }
   using ReturnType = std::shared_ptr<storage::ObjectDescriptorConnection>;
   return pending.then([rp = std::move(resume_policy), fa = std::move(factory),
                        qfa = std::move(clean_resume_factory),
                        rs = std::move(p.read_spec),
-                       options = std::move(p.options), refresh = refresh_](
+                       options = std::move(p.options), refresh = refresh_,
+                       sc = std::move(stall_config)](
                           auto f) mutable -> StatusOr<ReturnType> {
     auto result = f.get();
     if (!result) return std::move(result).status();
@@ -368,7 +414,8 @@ AsyncConnectionImpl::Open(OpenParams p) {
     };
     auto impl = std::make_shared<ObjectDescriptorImpl>(
         std::move(rp), std::move(fa), std::move(qfa), std::move(rs),
-        std::move(result->stream), std::move(options), std::move(transport_ok));
+        std::move(result->stream), std::move(options), std::move(transport_ok),
+        std::move(sc));
     impl->Start(std::move(result->first_response));
     return ReturnType(impl);
   });

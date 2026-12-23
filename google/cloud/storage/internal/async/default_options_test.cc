@@ -124,6 +124,28 @@ TEST(DefaultOptionsAsync, OTelSpanEnrichmentOption) {
           google::cloud::storage_experimental::OTelSpanEnrichmentOption>());
 }
 
+TEST(DefaultOptionsAsync, ActiveReadStallTimeoutOption) {
+  using Config = storage_experimental::ActiveReadStallTimeoutConfig;
+  auto const options = DefaultOptionsAsync({});
+  EXPECT_EQ(
+      options.get<storage_experimental::ActiveReadStallTimeoutOption>(),
+      (Config{std::chrono::milliseconds(250), 0.99}));
+
+  auto const updated = DefaultOptionsAsync(
+      Options{}.set<storage_experimental::ActiveReadStallTimeoutOption>(
+          Config{std::chrono::milliseconds(1000), 0.95}));
+  EXPECT_EQ(
+      updated.get<storage_experimental::ActiveReadStallTimeoutOption>(),
+      (Config{std::chrono::milliseconds(1000), 0.95}));
+
+  auto const disabled = DefaultOptionsAsync(
+      Options{}.set<storage_experimental::ActiveReadStallTimeoutOption>(
+          Config{std::chrono::milliseconds(0)}));
+  EXPECT_EQ(
+      disabled.get<storage_experimental::ActiveReadStallTimeoutOption>(),
+      (Config{std::chrono::milliseconds(0), 0.99}));
+}
+
 }  // namespace
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage_internal

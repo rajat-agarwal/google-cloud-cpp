@@ -17,6 +17,7 @@
 
 #include "google/cloud/internal/attributes.h"
 #include "google/cloud/version.h"
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -112,6 +113,97 @@ struct EnableMultiStreamOptimizationOption {
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage
+
+namespace storage_experimental {
+GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
+
+/**
+ * Configuration for adaptive active-only mid-stream stall detection on async
+ * BiDi read streams (`AsyncClient::Open()` / `ObjectDescriptor`).
+ *
+ * Matches the Go SDK's `ReadStallTimeoutConfig` design: callers supply a
+ * minimum timeout floor and target latency percentile, while the SDK maintains
+ * a per-bucket MIMD adaptive threshold and bounded per-stream geometric backoff
+ * internally.
+ *
+ * @ingroup storage-options
+ */
+struct ActiveReadStallTimeoutConfig {
+  /// Base (minimum) timeout for active-only mid-stream stall detection.
+  /// Defaults to `250ms`. Set to `<= 0ms` to disable active stall recovery.
+  std::chrono::milliseconds min_timeout{250};
+
+  /// Target latency percentile in `(0.0, 1.0)` tracked by the per-bucket
+  /// adaptive delay (e.g., `0.99` tracks P99, `0.95` tracks P95, `0.999`
+  /// tracks P99.9). Values outside `(0.0, 1.0)` or non-finite values fall back
+  /// to `0.99`. Client-scoped: applied at client creation time when the
+  /// per-bucket delay manager is initialized; per-call changes are ignored.
+  double target_percentile{0.99};
+};
+
+inline bool operator==(ActiveReadStallTimeoutConfig const& lhs,
+                       ActiveReadStallTimeoutConfig const& rhs) {
+  return lhs.min_timeout == rhs.min_timeout &&
+         lhs.target_percentile == rhs.target_percentile;
+}
+
+inline bool operator!=(ActiveReadStallTimeoutConfig const& lhs,
+                       ActiveReadStallTimeoutConfig const& rhs) {
+  return !(lhs == rhs);
+}
+
+/**
+ * Configure adaptive active-only mid-stream stall recovery for async BiDi read
+ * streams (`AsyncClient::Open()` / `ObjectDescriptor`).
+ *
+ * Unlike `DownloadStallTimeoutOption` (which bounds transport `Start()`,
+ * `Write()`, and idle RPC reads as a coarse safety net), this timer is armed
+ * only while at least one `ObjectDescriptor::Read()` range is actively waiting
+ * for bytes from GCS. If no data arrives for the effective timeout while ranges
+ * are active, the stalled BiDi stream is cancelled and re-opened cleanly,
+ * requesting only the remaining unread suffix of each in-flight range.
+ *
+ * Internally, the SDK tracks a per-bucket adaptive threshold targeting
+ * `target_percentile` driven by per-range first-byte samples and stall/overload
+ * signals (`RESOURCE_EXHAUSTED` / stall-reopen `UNAVAILABLE`), never dropping
+ * below `min_timeout`. Each stream applies bounded geometric backoff (`1x`,
+ * `2x`, `4x` of the bucket delay) before disarming and falling back to the
+ * scaled `DownloadStallTimeoutOption` (when `> 0`; if `DownloadStallTimeoutOption`
+ * is `0`, level 3 disarms with no fallback stall timer other than the RPC
+ * deadline). Active stall re-opens are bounded by this 3-level ladder and do
+ * not consume `ResumePolicy` error budget.
+ *
+ * Scope:
+ * - Client-level: `min_timeout` must be `> 0ms` when constructing `AsyncClient`
+ *   to initialize the connection-wide per-bucket delay manager (with
+ *   `target_percentile`). Per-call opt-in when disabled on the client is a
+ *   no-op.
+ * - Per-call (`AsyncClient::Open()`): setting `min_timeout <= 0ms` opts out for
+ *   that descriptor; setting `min_timeout` higher than the client's floor
+ *   raises the minimum floor for that descriptor. Positive values below the
+ *   client's `min_timeout` do not lower the shared bucket floor, and per-call
+ *   `target_percentile` is ignored.
+ *
+ * @par Example
+ * @code
+ * namespace gcs = ::google::cloud::storage;
+ * namespace gcs_ex = ::google::cloud::storage_experimental;
+ * // Active stall recovery is enabled by default with {250ms, 0.99}.
+ * // Customize the floor/percentile or pass 0ms to disable:
+ * auto client = gcs::AsyncClient(
+ *     google::cloud::Options{}
+ *         .set<gcs_ex::ActiveReadStallTimeoutOption>(
+ *             {std::chrono::milliseconds(250), 0.99}));
+ * @endcode
+ *
+ * @ingroup storage-options
+ */
+struct ActiveReadStallTimeoutOption {
+  using Type = ActiveReadStallTimeoutConfig;
+};
+
+GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
+}  // namespace storage_experimental
 }  // namespace cloud
 }  // namespace google
 
