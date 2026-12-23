@@ -42,6 +42,7 @@ google_cloud_cpp_storage_grpc_hdrs = [
     "internal/async/connection_impl.h",
     "internal/async/connection_tracing.h",
     "internal/async/default_options.h",
+    "internal/async/dynamic_delay.h",
     "internal/async/handle_redirect_error.h",
     "internal/async/insert_object.h",
     "internal/async/multi_stream_manager.h",
