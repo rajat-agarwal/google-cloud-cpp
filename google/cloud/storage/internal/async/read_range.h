@@ -88,6 +88,7 @@ class ReadRange {
                   std::move(bucket_name), std::move(object_name)) {}
 
   bool IsDone() const;
+  bool IsDoneOk() const;
 
   std::optional<google::storage::v2::ReadRange> RangeForResume(
       std::int64_t read_id) const;

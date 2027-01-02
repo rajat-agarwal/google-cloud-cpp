@@ -17,6 +17,7 @@
 
 #include "google/cloud/storage/async/object_descriptor_connection.h"
 #include "google/cloud/storage/async/resume_policy.h"
+#include "google/cloud/storage/internal/async/dynamic_delay.h"
 #include "google/cloud/storage/internal/async/multi_stream_manager.h"
 #include "google/cloud/storage/internal/async/object_descriptor_reader.h"
 #include "google/cloud/storage/internal/async/open_stream.h"
@@ -64,9 +65,28 @@ struct ReadStream : public storage_internal::StreamBase {
   std::optional<google::cloud::internal::SteadyClock::time_point> last_progress;
   std::uint64_t stall_timer_generation = 0;
   bool stall_timer_armed = false;
+  std::chrono::milliseconds stall_timer_bucket_delay{0};
   google::cloud::future<void> stall_timer;
   bool stall_recovery_triggered = false;
   bool stall_recovery_resuming = false;
+  // Per-stream geometric backoff state carried across `OnResume()`.
+  // Kept per-stream (rather than shared across `MakeSubsequentStream()`
+  // siblings) so a localized network stall on one subchannel does not disarm
+  // stall detection on a healthy sibling stream.
+  // Levels 0, 1, 2 probe at 1x, 2x, 4x of the bucket's `DynamicDelay`; level 3
+  // disarms active stall recovery and falls back to `DownloadStallTimeout`.
+  int stall_backoff_level = 0;
+  std::uint64_t slow_epoch = 0;
+  std::int64_t clean_bytes = 0;
+  // Per-range send timestamps stamped in `Flush()` (and constructor for
+  // pre-warmed ranges) when stall recovery is enabled; erased on first data
+  // chunk or stall cancellation for range-size-invariant sampling.
+  std::unordered_map<std::int64_t,
+                     google::cloud::internal::SteadyClock::time_point>
+      range_sent_at;
+  // Snapshot of `slow_epoch` when each active range was added, carried across
+  // `OnResume()` so `stall_backoff_level` decays only on clean completions.
+  std::unordered_map<std::int64_t, std::uint64_t> range_epoch_at_add;
   // Consecutive resume attempts for *this* stream, used only for diagnostics.
   // Guarded by the descriptor's `mu_`.
   //
@@ -84,6 +104,7 @@ struct ReadStream : public storage_internal::StreamBase {
 struct StallRecoveryConfig {
   std::optional<CompletionQueue> cq;
   std::chrono::milliseconds active_stall_timeout{0};
+  std::shared_ptr<DynamicDelay> bucket_delay;
   std::shared_ptr<google::cloud::internal::SteadyClock const> clock;
 };
 
@@ -219,6 +240,12 @@ class ObjectDescriptorImpl
     return cq_.has_value() &&
            active_stall_timeout_ > std::chrono::milliseconds::zero();
   }
+  std::chrono::milliseconds BucketDelay() const;
+  // Must be called while holding `mu_`. Returns `std::nullopt` when active
+  // stall recovery is disarmed for @p read_stream (backoff exhausted or
+  // effective timeout >= scaled `DownloadStallTimeoutOption`).
+  std::optional<std::chrono::milliseconds> EffectiveStallTimeoutLocked(
+      ReadStream const& read_stream) const;
   // Must be called while holding `mu_`.
   PendingStallTimer PrepareStallTimerLocked(StreamIterator it,
                                             std::chrono::milliseconds delay);
@@ -235,6 +262,11 @@ class ObjectDescriptorImpl
   void OnStallTimer(std::shared_ptr<ReadStream> const& read_stream,
                     std::shared_ptr<OpenStream> const& stream,
                     std::uint64_t generation, bool allow_rearm = true);
+  // Must be called while holding `mu_`, before `CleanupDoneRanges()`. Removes
+  // finished ranges from `range_epoch_at_add` / `range_sent_at` and decays
+  // `stall_backoff_level` by at most 1 per `OnRead()` batch on clean OK
+  // completions (`epoch_at_add == slow_epoch`).
+  void ReconcileCompletedRangesLocked(StreamIterator it);
 
   void Resume(std::shared_ptr<ReadStream> const& read_stream,
               Status const& status, google::rpc::Status const& proto_status,
@@ -306,6 +338,8 @@ class ObjectDescriptorImpl
   std::function<bool()> transport_ok_;
   std::optional<CompletionQueue> cq_;
   std::chrono::milliseconds active_stall_timeout_{0};
+  std::chrono::milliseconds download_stall_timeout_{0};
+  std::shared_ptr<DynamicDelay> bucket_delay_;
   std::shared_ptr<google::cloud::internal::SteadyClock const> clock_;
 };
 
